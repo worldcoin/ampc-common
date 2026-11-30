@@ -8,7 +8,7 @@ use eyre::{ensure, Result};
 
 /// Reduce three Boolean-shared 16-bit summands to A and B with the same sum mod 2^16.
 /// Preprocess each summand's batch with
-/// [`transpose_rss5_u16`]
+/// [`transpose_rss5_u16`](ampc_secret_sharing::shares::vecshare_bittranspose::transpose_rss5_u16).
 /// It produces 16 bit planes, LSB first: plane `j` holds shares of bit `j` across
 /// comparisons, with each u64 component packing up to 64 comparisons.
 /// Both outputs use the same layout.
@@ -54,8 +54,7 @@ pub async fn full_adder_reduce(
         }
     }
 
-    // Batch all 15 carry planes into one call. Its current dealer implementation
-    // is sequential, so this is not yet a single communication round.
+    // Batch all 15 carry planes into one all-party dealer communication round.
     let products = and_many(session, threshold, &and_lhs, &and_rhs).await?;
     ensure!(
         products.len() == and_lhs.len(),
