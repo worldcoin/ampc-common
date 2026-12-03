@@ -330,7 +330,7 @@ mod test {
     fn quantum_box_cli_requires_a_positive_generation_and_explicit_action() {
         let args = [
             "key-manager", "--node-id", "0", "quantum-box",
-            "--secret-arn", "arn:aws:secretsmanager:eu-central-1:123456789012:secret:stage/iris-mpc/quantum-box-seed-0-1-abCD12",
+            "--secret-arn", "arn:aws:secretsmanager:eu-central-1:123456789012:secret:stage/iris-mpc/quantum-box-share-encryption-seed-0-1-abCD12",
             "--generation", "1", "provision",
         ];
         let parsed = KeyManagerCli::try_parse_from(args).unwrap();

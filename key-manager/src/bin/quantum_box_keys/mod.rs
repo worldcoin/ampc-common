@@ -1,6 +1,7 @@
 use std::{
     io::{self, Write},
     num::NonZeroU32,
+    path::PathBuf,
     time::Duration,
 };
 
@@ -10,7 +11,7 @@ use aws_sdk_secretsmanager::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use clap::Subcommand;
-use eyre::{ensure, eyre, Result};
+use eyre::{ensure, eyre, Result, WrapErr};
 use quantum_box::SecretKey;
 use rand::{rngs::OsRng, RngCore};
 use serde::Serialize;
@@ -27,6 +28,9 @@ pub(super) struct Args {
     secret_arn: String,
     #[arg(long)]
     generation: NonZeroU32,
+    /// Also write the public JSON result to this path.
+    #[arg(long)]
+    public_output_file: Option<PathBuf>,
     #[command(subcommand)]
     action: Action,
 }
@@ -103,11 +107,27 @@ impl Args {
                 "Stored seed does not match the expected Quantum Box key ID"
             );
         }
-        let mut output = io::stdout().lock();
-        serde_json::to_writer_pretty(&mut output, &entry)?;
-        writeln!(output)?;
-        Ok(())
+        write_public_entry(
+            &entry,
+            self.public_output_file.as_deref(),
+            io::stdout().lock(),
+        )
     }
+}
+
+fn write_public_entry(
+    entry: &PublicKeyEntry,
+    path: Option<&std::path::Path>,
+    mut output: impl Write,
+) -> Result<()> {
+    let mut json = serde_json::to_vec_pretty(entry)?;
+    json.push(b'\n');
+    if let Some(path) = path {
+        std::fs::write(path, &json)
+            .wrap_err_with(|| format!("Write public Quantum Box entry to {}", path.display()))?;
+    }
+    output.write_all(&json)?;
+    Ok(())
 }
 
 async fn provision_seed(client: &Client, arn: &str) -> Result<Zeroizing<Vec<u8>>> {
@@ -196,7 +216,8 @@ fn validate_target<'a>(
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
         "Invalid AWS region in secret ARN"
     );
-    let prefix = format!("{environment}/{app_name}/quantum-box-seed-{party}-{generation}-");
+    let prefix =
+        format!("{environment}/{app_name}/quantum-box-share-encryption-seed-{party}-{generation}-");
     ensure!(
         resource
             .strip_prefix(&prefix)
@@ -234,7 +255,7 @@ mod tests {
 
     #[test]
     fn secret_arn_is_scoped_to_environment_app_party_and_generation() {
-        let arn = "arn:aws:secretsmanager:eu-central-1:123456789012:secret:stage/iris-mpc/quantum-box-seed-1-42-abCD12";
+        let arn = "arn:aws:secretsmanager:eu-central-1:123456789012:secret:stage/iris-mpc/quantum-box-share-encryption-seed-1-42-abCD12";
         let generation = NonZeroU32::new(42).unwrap();
         assert_eq!(
             validate_target(arn, "stage", "iris-mpc", 1, generation).unwrap(),
@@ -254,7 +275,8 @@ mod tests {
         for invalid in [
             arn.replace("eu-central-1", "eu.example.org"),
             arn.replace("123456789012", "12345678901"),
-            arn.replace("quantum-box-seed", "ecdh-private-key"),
+            arn.replace("quantum-box-share-encryption-seed", "ecdh-private-key"),
+            arn.replace("quantum-box-share-encryption-seed", "quantum-box-seed"),
             arn.replace("-abCD12", ""),
         ] {
             assert!(validate_target(&invalid, "stage", "iris-mpc", 1, generation).is_err());
@@ -302,6 +324,26 @@ mod tests {
             );
             assert_ne!(other.key_id, entry.key_id);
         }
+    }
+
+    #[test]
+    fn public_result_is_only_registry_metadata() {
+        let entry = public_key_entry(
+            "stage",
+            "iris-mpc",
+            0,
+            NonZeroU32::new(1).unwrap(),
+            &[1; 1216],
+        );
+        let mut output = Vec::new();
+        write_public_entry(&entry, None, &mut output).unwrap();
+        let expected =
+            serde_json::json!({"key_b64": entry.key_b64, "key_id": entry.key_id, "chk": entry.chk});
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+            expected
+        );
+        assert!(output.len() < 4096);
     }
 
     #[test]
