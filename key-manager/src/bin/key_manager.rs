@@ -13,6 +13,8 @@ use clap::{Parser, Subcommand};
 use eyre::{bail, Result};
 use reqwest::Client;
 
+mod quantum_box_keys;
+
 #[derive(Debug, Parser)] // requires `derive` feature
 #[command(name = "key-manager")]
 #[command(about = "Key manager CLI", long_about = None)]
@@ -28,6 +30,7 @@ struct KeyManagerCli {
     #[arg(long, env, default_value = "stage")]
     env: String,
 
+    /// AWS region for legacy keys. Quantum Box uses the region in its secret ARN.
     #[arg(short, long, env, default_value = "eu-north-1")]
     region: String,
 
@@ -54,6 +57,8 @@ struct KeyManagerCli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Provision or verify a Quantum Box key in the party’s Secrets Manager account
+    QuantumBox(quantum_box_keys::Args),
     /// Rotate private and public keys
     #[command(arg_required_else_help = true)]
     Rotate {
@@ -80,6 +85,13 @@ async fn main() -> Result<()> {
 
     let args = KeyManagerCli::parse();
     let region = args.region;
+    if let Commands::QuantumBox(command) = args.command {
+        eyre::ensure!(
+            args.endpoint_url.is_none(),
+            "Quantum Box requires the AWS Secrets Manager endpoint"
+        );
+        return command.run(&args.env, &args.app_name, &args.node_id).await;
+    }
 
     let region_provider = S3Region::new(region.clone());
     let shared_config = aws_config::from_env().region(region_provider).load().await;
@@ -90,6 +102,7 @@ async fn main() -> Result<()> {
         args.env, args.app_name, args.node_id
     );
     match args.command {
+        Commands::QuantumBox(_) => unreachable!("handled before loading legacy AWS configuration"),
         Commands::Rotate { dry_run } => {
             rotate_keys(
                 &shared_config,
@@ -311,6 +324,21 @@ mod test {
     fn test_keypair() -> Keypair {
         let seed = Seed::try_from([0u8; 32].as_slice()).unwrap();
         Keypair::from_seed(&seed).unwrap()
+    }
+
+    #[test]
+    fn quantum_box_cli_requires_a_positive_generation_and_explicit_action() {
+        let args = [
+            "key-manager", "--node-id", "0", "quantum-box",
+            "--secret-arn", "arn:aws:secretsmanager:eu-central-1:123456789012:secret:stage/iris-mpc/quantum-box-seed-0-1-abCD12",
+            "--generation", "1", "provision",
+        ];
+        let parsed = KeyManagerCli::try_parse_from(args).unwrap();
+        assert!(matches!(parsed.command, Commands::QuantumBox(_)));
+        assert!(KeyManagerCli::try_parse_from(&args[..args.len() - 1]).is_err());
+        let mut bad = args;
+        bad[7] = "0";
+        assert!(KeyManagerCli::try_parse_from(bad).is_err());
     }
 
     #[test]

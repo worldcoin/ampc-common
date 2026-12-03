@@ -55,3 +55,20 @@ Delete the temporary pod:
 ```bash
 kubectl delete pod temporary-key-manager -n <your-namespace>
 ```
+
+## Quantum Box keys
+
+Use `quantum-box` to provision a key or verify its public key against an expected key ID. The command targets a separate, pre-created, KMS-encrypted Secrets Manager secret for each application, environment, party, and generation. Use the full ARN of `{env}/{app-name}/quantum-box-seed-{node-id}-{generation}` from the party's approved AWS account and region. The command takes its region from the ARN. The legacy `rotate` command and S3 options apply to legacy keys.
+
+Run inside the party's authorized boundary. Use the service's existing namespace, for example `iris-mpc`, `face-ampc`, or `deep-identifier`. The Infra and party operator own secret creation and access. The provisioning role needs `GetSecretValue` and `PutSecretValue`. A reader or verification-only role needs `GetSecretValue`. IAM and KMS policies scope access to that party's approved secrets.
+
+```sh
+key-manager --env "$environment" --app-name "$app_name" --node-id "$party_id" quantum-box \
+  --generation "$generation" --secret-arn "$secret_arn" provision > "$public_entry"
+key-manager --env "$environment" --app-name "$app_name" --node-id "$party_id" quantum-box \
+  --generation "$generation" --secret-arn "$secret_arn" verify --key-id "$expected_key_id"
+```
+
+Provisioning fills an empty generation with a fresh 32-byte OS-random seed stored as `SecretBinary` under the fixed `VersionId` `ampc-quantum-box-seed-v1-00000000`. The version token is scoped to the individual AWS secret and shared by all applications. Re-run provisioning with the same ARN and generation after a timeout or interrupted run to recover the existing version. Keep automatic rotation disabled on these generation secrets. Allocate a new secret for each new generation and retain old versions for the service's cache and replay windows.
+
+The command returns public JSON with `key_b64` (standard padded base64 of the 1216-byte X-Wing public key), `chk` (SHA-256 of the base64 text with a `sha256:` prefix), and `key_id`. The key ID is lowercase hex SHA-256 of `{app-name}/quantum-box/v1/{env}/{node-id}/{generation}`, one NUL byte, and the raw public key. Party ordering, registry publishing, and rollout belong to the service that consumes the entry.
