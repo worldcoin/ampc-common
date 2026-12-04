@@ -9,9 +9,39 @@ use aws_sdk_secretsmanager::{
     Client as SecretsManagerClient, Error as SecretsManagerError,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use clap::{Parser, Subcommand};
-use eyre::{bail, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use eyre::{bail, ensure, eyre, Result};
+use quantum_box::{PublicKey as QuantumBoxPublicKey, SecretKey as QuantumBoxSecretKey};
+use rand::{rngs::OsRng, RngCore};
 use reqwest::Client;
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum KeyType {
+    /// Legacy Curve25519 sealed-box keypair
+    #[default]
+    Ecdh,
+    /// Post-quantum X-Wing (Quantum Box) keypair stored as a 32-byte seed
+    #[value(name = "quantum-box")]
+    QuantumBox,
+}
+
+impl KeyType {
+    fn default_public_key_object_name_prefix(self) -> &'static str {
+        match self {
+            KeyType::Ecdh => "public-key",
+            KeyType::QuantumBox => "quantum-box-public-key",
+        }
+    }
+
+    fn secret_id(self, env: &str, app_name: &str, node_id: &str) -> String {
+        match self {
+            KeyType::Ecdh => format!("{env}/{app_name}/ecdh-private-key-{node_id}"),
+            KeyType::QuantumBox => format!("{env}/{app_name}/quantum-box-private-key-{node_id}"),
+        }
+    }
+}
 
 #[derive(Debug, Parser)] // requires `derive` feature
 #[command(name = "key-manager")]
@@ -37,19 +67,32 @@ struct KeyManagerCli {
     #[arg(short, long, env, default_value = "iris-mpc")]
     app_name: String,
 
+    /// Encryption key type to rotate or validate (`ecdh` or `quantum-box`).
+    #[arg(long, env, value_enum, default_value_t = KeyType::Ecdh)]
+    key_type: KeyType,
+
     #[arg(short, long, env, default_value = "wf-smpcv2-stage-public-keys")]
     public_key_bucket_name: String,
 
     /// Prefix for the public-key S3 object name. Final object key is `{prefix}-{node_id}`.
+    /// Defaults to `public-key` for `ecdh` and `quantum-box-public-key` for `quantum-box`.
     /// Allows colocating public keys for multiple services in the same bucket without collision.
-    #[arg(long, env, default_value = "public-key")]
-    public_key_object_name_prefix: String,
+    #[arg(long, env, default_value = None)]
+    public_key_object_name_prefix: Option<String>,
 
     /// Optional override for the S3 bucket's region. When unset, falls back to `--region`.
     /// Use when the bucket lives in a different region from the Secrets Manager secret
     /// (e.g. SM in eu-central-1, bucket in eu-north-1).
     #[arg(long, env, default_value = None)]
     public_key_bucket_region: Option<String>,
+}
+
+impl KeyManagerCli {
+    fn resolved_public_key_object_name_prefix(&self) -> &str {
+        self.public_key_object_name_prefix
+            .as_deref()
+            .unwrap_or_else(|| self.key_type.default_public_key_object_name_prefix())
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -79,20 +122,24 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     let args = KeyManagerCli::parse();
-    let region = args.region;
+    let region = args.region.clone();
+    let key_type = args.key_type;
 
     let region_provider = S3Region::new(region.clone());
     let shared_config = aws_config::from_env().region(region_provider).load().await;
 
-    let object_name = format!("{}-{}", args.public_key_object_name_prefix, args.node_id);
-    let private_key_secret_id: String = format!(
-        "{}/{}/ecdh-private-key-{}",
-        args.env, args.app_name, args.node_id
+    let object_name = format!(
+        "{}-{}",
+        args.resolved_public_key_object_name_prefix(),
+        args.node_id
     );
+    let private_key_secret_id = key_type.secret_id(&args.env, &args.app_name, &args.node_id);
+
     match args.command {
         Commands::Rotate { dry_run } => {
             rotate_keys(
                 &shared_config,
+                key_type,
                 &object_name,
                 &private_key_secret_id,
                 dry_run,
@@ -108,12 +155,13 @@ async fn main() -> Result<()> {
         } => {
             validate_keys(
                 &shared_config,
+                key_type,
                 &private_key_secret_id,
                 &version_stage,
                 b64_pub_key,
                 &object_name,
                 &args.public_key_bucket_name,
-                region.clone(),
+                region,
                 args.public_key_bucket_region,
                 args.endpoint_url,
             )
@@ -123,9 +171,76 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn generate_encoded_keypair(key_type: KeyType) -> Result<(String, Zeroizing<String>)> {
+    match key_type {
+        KeyType::Ecdh => {
+            let keypair = Keypair::generate()?;
+            let pub_key_str = STANDARD.encode(keypair.public_key);
+            let priv_key_str = Zeroizing::new(STANDARD.encode(keypair.private_key.as_ref()));
+            Ok((pub_key_str, priv_key_str))
+        }
+        KeyType::QuantumBox => {
+            let mut seed = Zeroizing::new([0u8; 32]);
+            OsRng
+                .try_fill_bytes(&mut seed[..])
+                .map_err(|_| eyre!("OS randomness unavailable"))?;
+            let public_key = QuantumBoxSecretKey::from_seed(&seed).public_key();
+            let pub_key_str = STANDARD.encode(public_key.to_bytes());
+            let priv_key_str = Zeroizing::new(STANDARD.encode(*seed));
+            Ok((pub_key_str, priv_key_str))
+        }
+    }
+}
+
+fn verify_encoded_keypair(key_type: KeyType, b64_pub_key: &str, b64_priv_key: &str) -> Result<()> {
+    match key_type {
+        KeyType::Ecdh => {
+            let user_pubkey = STANDARD.decode(b64_pub_key.as_bytes())?;
+            let pub_key = PublicKey::try_from(user_pubkey.as_slice())
+                .map_err(|_| eyre!("Invalid ECDH public key"))?;
+
+            let user_privkey = Zeroizing::new(STANDARD.decode(b64_priv_key.as_bytes())?);
+            let decoded_priv_key = PrivateKey::try_from(user_privkey.as_slice())
+                .map_err(|_| eyre!("Invalid ECDH private key"))?;
+
+            ensure!(
+                decoded_priv_key.public_key()? == pub_key,
+                "Stored ECDH private key does not match public key"
+            );
+            Ok(())
+        }
+        KeyType::QuantumBox => {
+            let pub_key_bytes = STANDARD.decode(b64_pub_key.as_bytes())?;
+            let pub_key = QuantumBoxPublicKey::from_bytes(&pub_key_bytes)
+                .map_err(|_| eyre!("Invalid Quantum Box public key"))?;
+
+            let seed_vec = Zeroizing::new(STANDARD.decode(b64_priv_key.as_bytes())?);
+            let seed: &[u8; 32] = seed_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| eyre!("Quantum Box seed must be exactly 32 bytes"))?;
+            let derived_pub_key = QuantumBoxSecretKey::from_seed(seed).public_key();
+
+            ensure!(
+                derived_pub_key.to_bytes() == pub_key.to_bytes(),
+                "Stored Quantum Box seed does not match public key"
+            );
+            Ok(())
+        }
+    }
+}
+
+fn public_key_checksum(b64_pub_key: &str) -> String {
+    format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(b64_pub_key.as_bytes()))
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn validate_keys(
     sdk_config: &SdkConfig,
+    key_type: KeyType,
     secret_id: &str,
     version_stage: &str,
     b64_pub_key: Option<String>,
@@ -143,31 +258,29 @@ async fn validate_keys(
 
     let sm_client = SecretsManagerClient::from_conf(sm_config_builder.build());
 
-    // Parse user-provided public key, if present
-    let pub_key = if let Some(b64_pub_key) = b64_pub_key {
-        let user_pubkey = STANDARD.decode(b64_pub_key.as_bytes()).unwrap();
-        PublicKey::try_from(user_pubkey.as_slice()).expect("Invalid public key")
+    // Parse user-provided public key, if present; otherwise download from S3.
+    let pub_key_str = if let Some(b64_pub_key) = b64_pub_key {
+        b64_pub_key
     } else {
-        // Otherwise, get the latest one from S3 using HTTPS.
-        // Use the bucket-region override if provided, otherwise fall back to the main region.
         let s3_region = bucket_region.unwrap_or(region);
-        let user_pubkey_string = download_key_from_s3(bucket_name, object_name, s3_region).await?;
-        let user_pubkey = STANDARD.decode(user_pubkey_string.as_bytes()).unwrap();
-        PublicKey::try_from(user_pubkey.as_slice()).expect("Invalid public key")
+        download_key_from_s3(bucket_name, object_name, s3_region).await?
     };
 
     let private_key = download_key_from_asm(&sm_client, secret_id, version_stage).await?;
-    let data = private_key.secret_string.unwrap();
-    let user_privkey = STANDARD.decode(data.as_bytes()).unwrap();
-    let decoded_priv_key = PrivateKey::try_from(user_privkey.as_slice()).unwrap();
+    let data = Zeroizing::new(
+        private_key
+            .secret_string
+            .ok_or_else(|| eyre!("Secret string missing for {secret_id} ({version_stage})"))?,
+    );
 
-    assert_eq!(decoded_priv_key.public_key()?, pub_key);
+    verify_encoded_keypair(key_type, &pub_key_str, &data)?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn rotate_keys(
     sdk_config: &SdkConfig,
+    key_type: KeyType,
     object_name: &str,
     private_key_secret_id: &str,
     dry_run: Option<bool>,
@@ -193,30 +306,19 @@ async fn rotate_keys(
     let s3_client = S3Client::from_conf(s3_config_builder.build());
     let sm_client = SecretsManagerClient::from_conf(sm_config_builder.build());
 
-    let keypair = Keypair::generate()?;
-    let public_key = keypair.public_key;
-    let private_key = &keypair.private_key;
-    let pub_key_str = STANDARD.encode(public_key);
-    let priv_key_str = STANDARD.encode(private_key.as_ref());
+    let (pub_key_str, priv_key_str) = generate_encoded_keypair(key_type)?;
+    let checksum = public_key_checksum(&pub_key_str);
 
     if dry_run.unwrap_or(false) {
         println!("Dry run enabled, skipping upload of public key to S3");
         println!("Public key: {}", pub_key_str);
+        println!("Public key checksum: {}", checksum);
 
-        let user_pubkey = STANDARD.decode(pub_key_str.as_bytes()).unwrap();
-        let decoded_pub_key = PublicKey::try_from(user_pubkey.as_slice()).unwrap();
-
-        assert_eq!(public_key, decoded_pub_key);
-
-        let user_privkey = STANDARD.decode(priv_key_str.as_bytes()).unwrap();
-        let decoded_priv_key = PrivateKey::try_from(user_privkey.as_slice()).unwrap();
-
-        assert_eq!(private_key, &decoded_priv_key);
-
+        verify_encoded_keypair(key_type, &pub_key_str, &priv_key_str)?;
         return Ok(());
     }
 
-    // Upload private key to secrets manager
+    // Upload private key (or Quantum Box seed) to Secrets Manager
     match upload_private_key_to_asm(&sm_client, private_key_secret_id, priv_key_str.as_str()).await
     {
         Ok(output) => {
@@ -237,6 +339,7 @@ async fn rotate_keys(
             println!("Bucket: {}", bucket_name);
             println!("Key: {}", object_name);
             println!("ETag: {}", output.e_tag.unwrap());
+            println!("Public key checksum: {}", checksum);
         }
         Err(e) => {
             eprintln!("Error uploading public key to S3: {:?}", e);
@@ -361,7 +464,38 @@ mod test {
             "true",
         ])
         .expect("CLI should parse with defaults");
-        assert_eq!(cli.public_key_object_name_prefix, "public-key");
+        assert_eq!(cli.key_type, KeyType::Ecdh);
+        assert_eq!(cli.resolved_public_key_object_name_prefix(), "public-key");
+        assert_eq!(
+            cli.key_type.secret_id("stage", "iris-mpc", "0"),
+            "stage/iris-mpc/ecdh-private-key-0"
+        );
+    }
+
+    #[test]
+    fn test_quantum_box_cli_defaults_and_secret_id() {
+        let cli = KeyManagerCli::try_parse_from([
+            "key-manager",
+            "--node-id",
+            "1",
+            "--key-type",
+            "quantum-box",
+            "--region",
+            "eu-central-1",
+            "rotate",
+            "--dry-run",
+            "true",
+        ])
+        .expect("CLI should parse quantum-box key type");
+        assert_eq!(cli.key_type, KeyType::QuantumBox);
+        assert_eq!(
+            cli.resolved_public_key_object_name_prefix(),
+            "quantum-box-public-key"
+        );
+        assert_eq!(
+            cli.key_type.secret_id("stage", "iris-mpc", "1"),
+            "stage/iris-mpc/quantum-box-private-key-1"
+        );
     }
 
     #[test]
@@ -377,7 +511,10 @@ mod test {
             "true",
         ])
         .expect("CLI should parse with provided prefix");
-        assert_eq!(cli.public_key_object_name_prefix, "custom-prefix");
+        assert_eq!(
+            cli.resolved_public_key_object_name_prefix(),
+            "custom-prefix"
+        );
     }
 
     #[test]
@@ -408,6 +545,35 @@ mod test {
         ])
         .expect("CLI should parse with provided bucket region");
         assert_eq!(cli.public_key_bucket_region, Some("eu-north-1".to_string()));
+    }
+
+    #[test]
+    fn test_quantum_box_generate_verify_and_roundtrip_seal() {
+        let (pub_key_b64, seed_b64) = generate_encoded_keypair(KeyType::QuantumBox).unwrap();
+        let pub_bytes = STANDARD.decode(pub_key_b64.as_bytes()).unwrap();
+        assert_eq!(pub_bytes.len(), 1216);
+        let seed_bytes = STANDARD.decode(seed_b64.as_bytes()).unwrap();
+        assert_eq!(seed_bytes.len(), 32);
+
+        verify_encoded_keypair(KeyType::QuantumBox, &pub_key_b64, &seed_b64).unwrap();
+
+        let (other_pub_b64, _) = generate_encoded_keypair(KeyType::QuantumBox).unwrap();
+        assert!(verify_encoded_keypair(KeyType::QuantumBox, &other_pub_b64, &seed_b64).is_err());
+        assert!(verify_encoded_keypair(
+            KeyType::QuantumBox,
+            &pub_key_b64,
+            &STANDARD.encode([0u8; 31])
+        )
+        .is_err());
+
+        // Ensure the stored base64 seed deterministically derives the same decryption key.
+        let seed: [u8; 32] = seed_bytes.try_into().unwrap();
+        let secret_key = QuantumBoxSecretKey::from_seed(&seed);
+        let public_key = QuantumBoxPublicKey::from_bytes(&pub_bytes).unwrap();
+        let share = b"synthetic iris share";
+        let ciphertext = QuantumBoxPublicKey::seal(&public_key, share, None).unwrap();
+        let opened = QuantumBoxSecretKey::unseal(&secret_key, &ciphertext, None).unwrap();
+        assert_eq!(opened, share);
     }
 
     #[test]

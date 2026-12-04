@@ -22,10 +22,9 @@ ignore = [
     # no untrusted XML is parsed via the vulnerable Attributes/NsReader read paths.
     { id = "RUSTSEC-2026-0194", reason = "quick-xml XML-parse DoS; unreachable via pprof flamegraph SVG generation, and unbumpable (pprof pins inferno ^0.11 -> quick-xml ^0.26; patched >= 0.41.0)" },
     { id = "RUSTSEC-2026-0195", reason = "quick-xml NsReader namespace-alloc DoS; unreachable via pprof flamegraph SVG generation, and unbumpable (pprof pins inferno ^0.11 -> quick-xml ^0.26; patched >= 0.41.0)" },
-    # Chrono is unmaintained, with no patched release. Its DateTime<Utc> types are part
-    # of the shared anon-stats APIs; replacing them needs a coordinated consumer migration.
-    # Remove this maintenance exception once Chrono is eliminated from the dependency graph.
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained Chrono has no patched release; retained for public datetime API compatibility pending a coordinated migration" },
+    # Chrono is part of the public anonymous-stats timestamp API used by AMPC services.
+    # Remove this exception after migrating those callers and the shared API together.
+    { id = "RUSTSEC-2026-0543", reason = "Maintenance advisory with no patched version. Preserve the public chrono timestamp types until downstream AMPC services migrate to a maintained replacement" },
     # pin-utils is archived; this is a maintenance advisory with no patched release.
     # Only transitive: hyper and aws-smithy-{http,runtime,types} still use it in our lockfile.
     # Remove this exception when dependency updates eliminate pin-utils from the graph.
