@@ -17,11 +17,11 @@ pub struct GalleryState {
     pub serial_ids_digest: [u8; 32],
 }
 
-/// Structural gallery state and the digest of the loaded share revisions.
+/// Row count, serial allocator, and digest of the loaded gallery's revisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryStateWithRevisionDigest {
-    #[serde(flatten)]
-    pub structural: GalleryState,
+    pub db_len: u64,
+    pub next_available_serial_id: i64,
     pub share_revisions_digest: [u8; 32],
 }
 
@@ -281,29 +281,32 @@ mod tests {
     }
 
     #[test]
-    fn revision_digest_extends_the_structural_json_contract() {
-        let structural = serde_json::to_value(state()).unwrap();
+    fn legacy_and_revision_aware_responses_carry_distinct_digests() {
+        let legacy = serde_json::to_value(state()).unwrap();
         assert_eq!(
-            structural,
+            legacy,
             serde_json::json!({
                 "db_len": 2,
                 "next_available_serial_id": 43,
                 "serial_ids_digest": vec![7; 32],
             })
         );
-        assert!(
-            serde_json::from_value::<GalleryStateWithRevisionDigest>(structural.clone()).is_err()
-        );
-        let mut expected = structural;
-        expected["share_revisions_digest"] = serde_json::json!(vec![8; 32]);
+        let revision_aware = serde_json::to_value(GalleryStateWithRevisionDigest {
+            db_len: 2,
+            next_available_serial_id: 43,
+            share_revisions_digest: [8; 32],
+        })
+        .unwrap();
         assert_eq!(
-            serde_json::to_value(GalleryStateWithRevisionDigest {
-                structural: state(),
-                share_revisions_digest: [8; 32],
+            revision_aware,
+            serde_json::json!({
+                "db_len": 2,
+                "next_available_serial_id": 43,
+                "share_revisions_digest": vec![8; 32],
             })
-            .unwrap(),
-            expected
         );
+        assert!(serde_json::from_value::<GalleryStateWithRevisionDigest>(legacy).is_err());
+        assert!(serde_json::from_value::<GalleryState>(revision_aware).is_err());
     }
 
     #[tokio::test]
@@ -313,7 +316,8 @@ mod tests {
             let (_servers, configs) =
                 start_gallery_servers(syncs.iter().map(RevisionAwareGallerySync::routes)).await;
             let local = GalleryStateWithRevisionDigest {
-                structural: state(),
+                db_len: 2,
+                next_available_serial_id: 43,
                 share_revisions_digest: digest_revisions(&[(1, [7; 32]), (5, [8; 32])]),
             };
             let mut last = local.clone();
