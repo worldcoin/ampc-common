@@ -98,6 +98,8 @@ pub enum SharesDecodingError {
     SerdeError(#[from] serde_json::error::Error),
     #[error("Failed to parse decrypted share: {0}")]
     ShareParsingError(String),
+    #[error("Secret rotated concurrently during load")]
+    SecretRotationInProgress,
 }
 
 impl From<SdkError<GetSecretValueError>> for SharesDecodingError {
@@ -520,11 +522,12 @@ type LoadedSecretPair = (Zeroizing<String>, Option<Zeroizing<String>>);
 /// Download `AWSCURRENT` and optional `AWSPREVIOUS` for `secret_id` from one
 /// consistent rotation view.
 ///
-/// If a rotation completes between the `AWSCURRENT` and `AWSPREVIOUS` calls,
-/// `AWSPREVIOUS` can return the version that was just read as `AWSCURRENT`.
-/// When both stages return identical material, re-read `AWSCURRENT` and reload
-/// both stages (up to `MAX_ROTATION_RELOAD_ATTEMPTS`) if a newer `AWSCURRENT`
-/// is observed.
+/// After reading `AWSPREVIOUS`, re-reads `AWSCURRENT` to confirm no rotation
+/// completed during the load. If `AWSCURRENT` changed (including across
+/// single or multiple rotations), reloads `AWSPREVIOUS` against the newer
+/// `AWSCURRENT` up to `MAX_ROTATION_RELOAD_ATTEMPTS` times. Fails with
+/// [`SharesDecodingError::SecretRotationInProgress`] if the retry budget is
+/// exhausted rather than returning an unverified pair.
 async fn download_current_and_previous_secrets(
     client: &SecretsManagerClient,
     secret_id: &str,
@@ -547,19 +550,10 @@ async fn download_current_and_previous_secrets(
 
     for attempt in 0..MAX_ROTATION_RELOAD_ATTEMPTS {
         let previous = download_optional_previous_secret(client, secret_id, key_kind).await?;
-
-        let Some(prev) = previous.as_ref() else {
-            return Ok(Some((current, None)));
-        };
-
-        if current.as_str() != prev.as_str() {
-            return Ok(Some((current, previous)));
-        }
-
-        // Current and previous matched; check whether a rotation completed between calls.
-        let refreshed_current =
+        let confirmed_current =
             download_secret_from_asm(client, secret_id, CURRENT_SECRET_LABEL).await?;
-        if refreshed_current.as_str() == current.as_str() {
+
+        if confirmed_current.as_str() == current.as_str() {
             return Ok(Some((current, previous)));
         }
 
@@ -569,11 +563,16 @@ async fn download_current_and_previous_secrets(
             attempt = attempt + 1,
             "Detected key rotation during Secrets Manager load; reloading AWSPREVIOUS"
         );
-        current = refreshed_current;
+        current = confirmed_current;
     }
 
-    let previous = download_optional_previous_secret(client, secret_id, key_kind).await?;
-    Ok(Some((current, previous)))
+    tracing::error!(
+        secret_id = %secret_id,
+        key_kind = %key_kind,
+        attempts = MAX_ROTATION_RELOAD_ATTEMPTS,
+        "Secret rotated concurrently across all reload attempts"
+    );
+    Err(SharesDecodingError::SecretRotationInProgress)
 }
 
 async fn download_optional_previous_secret(
@@ -1521,6 +1520,135 @@ mod tests {
                 key_stage: KeyStage::Previous,
             } if plaintext == MESSAGE
         ));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn from_storage_handles_double_rotation_without_mixing_stages() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let seed_a = [0xA1u8; 32];
+        let seed_b = [0xB2u8; 32];
+        let seed_c = [0xC3u8; 32];
+        let state = (
+            Arc::new(AtomicUsize::new(0)),
+            STANDARD.encode(seed_a),
+            STANDARD.encode(seed_b),
+            STANDARD.encode(seed_c),
+        );
+
+        // First AWSCURRENT read returns A; then two rotations advance live state
+        // to (AWSCURRENT=C, AWSPREVIOUS=B) before AWSPREVIOUS is read.
+        let app = Router::new()
+            .route(
+                "/",
+                post(
+                    move |State((reads, a, b, c)): State<(
+                        Arc<AtomicUsize>,
+                        String,
+                        String,
+                        String,
+                    )>,
+                          body: Bytes| async move {
+                        let body_str = std::str::from_utf8(&body).unwrap_or_default();
+                        let stage =
+                            extract_json_string_field(body_str, "VersionStage").unwrap_or_default();
+                        let secret = if stage == CURRENT_SECRET_LABEL {
+                            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                                a
+                            } else {
+                                c
+                            }
+                        } else {
+                            b
+                        };
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/x-amz-json-1.1")],
+                            serde_json::json!({ "SecretString": secret }).to_string(),
+                        )
+                    },
+                ),
+            )
+            .with_state(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = mock_secrets_manager_client(&format!("http://{addr}"), "eu-central-1");
+        let qb_keys = QuantumBoxKeyPairs::from_storage(client, "stage", "iris-mpc", 0, true)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let pk_c = quantum_box::SecretKey::from_seed(&seed_c).public_key();
+        let pk_b = quantum_box::SecretKey::from_seed(&seed_b).public_key();
+        let ct_c = quantum_box::PublicKey::seal(&pk_c, MESSAGE, None).unwrap();
+        let ct_b = quantum_box::PublicKey::seal(&pk_b, MESSAGE, None).unwrap();
+
+        assert!(matches!(
+            qb_keys.try_open(&ct_c),
+            QuantumBoxOpenOutcome::Opened {
+                plaintext,
+                key_stage: KeyStage::Current,
+            } if plaintext == MESSAGE
+        ));
+        assert!(matches!(
+            qb_keys.try_open(&ct_b),
+            QuantumBoxOpenOutcome::Opened {
+                plaintext,
+                key_stage: KeyStage::Previous,
+            } if plaintext == MESSAGE
+        ));
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn from_storage_errors_when_rotation_reload_budget_is_exhausted() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let version = Arc::new(AtomicU8::new(1));
+        let app = Router::new()
+            .route(
+                "/",
+                post(
+                    move |State(ver): State<Arc<AtomicU8>>, body: Bytes| async move {
+                        let body_str = std::str::from_utf8(&body).unwrap_or_default();
+                        let stage =
+                            extract_json_string_field(body_str, "VersionStage").unwrap_or_default();
+                        // Advance AWSCURRENT on every read so confirmation never matches.
+                        let byte = if stage == CURRENT_SECRET_LABEL {
+                            ver.fetch_add(1, Ordering::SeqCst)
+                        } else {
+                            ver.load(Ordering::SeqCst).saturating_sub(1)
+                        };
+                        let secret = STANDARD.encode([byte; 32]);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/x-amz-json-1.1")],
+                            serde_json::json!({ "SecretString": secret }).to_string(),
+                        )
+                    },
+                ),
+            )
+            .with_state(version);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = mock_secrets_manager_client(&format!("http://{addr}"), "eu-central-1");
+        let err = QuantumBoxKeyPairs::from_storage(client, "stage", "iris-mpc", 0, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SharesDecodingError::SecretRotationInProgress));
 
         handle.abort();
     }
