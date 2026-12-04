@@ -52,11 +52,21 @@ impl KeyStage {
 }
 
 /// Decrypted binary share payload together with decryption metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecryptedShare {
     pub plaintext: Vec<u8>,
     pub scheme: DecryptionScheme,
     pub key_stage: KeyStage,
+}
+
+impl fmt::Debug for DecryptedShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptedShare")
+            .field("scheme", &self.scheme)
+            .field("key_stage", &self.key_stage)
+            .field("plaintext_len", &self.plaintext.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Error, Debug)]
@@ -154,10 +164,7 @@ impl SharesEncryptionKeyPairs {
         let previous_sk_b64_string =
             download_optional_previous_secret(&client, &ecdh_secret_id, "ECDH").await?;
 
-        Self::from_b64_private_key_strings(
-            current_sk_b64_string,
-            previous_sk_b64_string.unwrap_or_default(),
-        )
+        Self::from_b64_private_key_zeroizing(current_sk_b64_string, previous_sk_b64_string)
     }
 
     /// Load legacy ECDH encryption key pairs together with Quantum Box keys from
@@ -194,22 +201,28 @@ impl SharesEncryptionKeyPairs {
         current_sk_b64_string: String,
         previous_sk_b64_string: String,
     ) -> Result<Self, SharesDecodingError> {
+        let current = Zeroizing::new(current_sk_b64_string);
+        let previous =
+            (!previous_sk_b64_string.is_empty()).then(|| Zeroizing::new(previous_sk_b64_string));
+        Self::from_b64_private_key_zeroizing(current, previous)
+    }
+
+    fn from_b64_private_key_zeroizing(
+        current_sk_b64_string: Zeroizing<String>,
+        previous_sk_b64_string: Option<Zeroizing<String>>,
+    ) -> Result<Self, SharesDecodingError> {
         let current_key_pair =
-            SharesEncryptionKeyPair::from_b64_private_key_string(current_sk_b64_string)?;
+            SharesEncryptionKeyPair::from_b64_private_key_zeroizing(current_sk_b64_string)?;
 
-        if previous_sk_b64_string.is_empty() {
-            return Ok(SharesEncryptionKeyPairs {
-                current_key_pair,
-                previous_key_pair: None,
-                quantum_box_key_pairs: None,
-            });
-        }
-
-        let previous_key_pair =
-            SharesEncryptionKeyPair::from_b64_private_key_string(previous_sk_b64_string)?;
+        let previous_key_pair = match previous_sk_b64_string {
+            Some(prev) if !prev.is_empty() => Some(
+                SharesEncryptionKeyPair::from_b64_private_key_zeroizing(prev)?,
+            ),
+            _ => None,
+        };
         Ok(SharesEncryptionKeyPairs {
             current_key_pair,
-            previous_key_pair: Some(previous_key_pair),
+            previous_key_pair,
             quantum_box_key_pairs: None,
         })
     }
@@ -289,7 +302,7 @@ impl QuantumBoxKeyPairs {
         let previous_seed_b64 =
             download_optional_previous_secret(&client, &secret_id, "Quantum Box").await?;
 
-        let key_pairs = Self::from_b64_seed_strings(current_seed_b64, previous_seed_b64)?;
+        let key_pairs = Self::from_b64_seed_zeroizing(current_seed_b64, previous_seed_b64)?;
         tracing::info!(
             secret_id = %secret_id,
             has_previous_key = key_pairs.previous_key_pair.is_some(),
@@ -302,9 +315,21 @@ impl QuantumBoxKeyPairs {
         current_seed_b64: String,
         previous_seed_b64: Option<String>,
     ) -> Result<Self, SharesDecodingError> {
-        let current_key_pair = QuantumBoxKeyPair::from_b64_seed_string(current_seed_b64)?;
+        Self::from_b64_seed_zeroizing(
+            Zeroizing::new(current_seed_b64),
+            previous_seed_b64.map(Zeroizing::new),
+        )
+    }
+
+    fn from_b64_seed_zeroizing(
+        current_seed_b64: Zeroizing<String>,
+        previous_seed_b64: Option<Zeroizing<String>>,
+    ) -> Result<Self, SharesDecodingError> {
+        let current_key_pair = QuantumBoxKeyPair::from_b64_seed_zeroizing(current_seed_b64)?;
         let previous_key_pair = match previous_seed_b64 {
-            Some(prev) if !prev.is_empty() => Some(QuantumBoxKeyPair::from_b64_seed_string(prev)?),
+            Some(prev) if !prev.is_empty() => {
+                Some(QuantumBoxKeyPair::from_b64_seed_zeroizing(prev)?)
+            }
             _ => None,
         };
         Ok(Self {
@@ -369,8 +394,11 @@ impl Drop for QuantumBoxKeyPair {
 
 impl QuantumBoxKeyPair {
     pub fn from_b64_seed_string(seed_b64: String) -> Result<Self, SharesDecodingError> {
-        let seed_b64 = Zeroizing::new(seed_b64);
-        let seed_bytes = Zeroizing::new(STANDARD.decode(seed_b64.as_bytes())?);
+        Self::from_b64_seed_zeroizing(Zeroizing::new(seed_b64))
+    }
+
+    fn from_b64_seed_zeroizing(seed_b64: Zeroizing<String>) -> Result<Self, SharesDecodingError> {
+        let seed_bytes = decode_base64_zeroizing(seed_b64.as_bytes())?;
         if seed_bytes.len() != QUANTUM_BOX_SEED_LENGTH {
             return Err(SharesDecodingError::ParsingKeyError);
         }
@@ -429,7 +457,10 @@ impl Drop for SharesEncryptionKeyPair {
 
 impl SharesEncryptionKeyPair {
     pub fn from_b64_private_key_string(sk: String) -> Result<Self, SharesDecodingError> {
-        let sk = Zeroizing::new(sk);
+        Self::from_b64_private_key_zeroizing(Zeroizing::new(sk))
+    }
+
+    fn from_b64_private_key_zeroizing(sk: Zeroizing<String>) -> Result<Self, SharesDecodingError> {
         // Parse the secret string - it might be JSON with a "private-key" field
         let sk_b64 = if sk.trim().starts_with('{') {
             let json: serde_json::Value =
@@ -444,11 +475,8 @@ impl SharesEncryptionKeyPair {
             sk
         };
 
-        let sk_bytes = Zeroizing::new(
-            STANDARD
-                .decode(sk_b64.as_bytes())
-                .map_err(SharesDecodingError::DecodingError)?,
-        );
+        let sk_bytes = decode_base64_zeroizing(sk_b64.as_bytes())
+            .map_err(SharesDecodingError::DecodingError)?;
         if sk_bytes.len() != seal::PRIVATE_KEY_LENGTH {
             return Err(SharesDecodingError::ParsingKeyError);
         }
@@ -488,6 +516,12 @@ impl SharesEncryptionKeyPair {
     }
 }
 
+fn decode_base64_zeroizing(input: &[u8]) -> Result<Zeroizing<Vec<u8>>, base64::DecodeError> {
+    let mut decoded = Zeroizing::new(Vec::new());
+    STANDARD.decode_vec(input, &mut decoded)?;
+    Ok(decoded)
+}
+
 fn ecdh_private_key_secret_id(env: &str, service_name: &str, party_id: usize) -> String {
     format!("{env}/{service_name}/ecdh-private-key-{party_id}")
 }
@@ -500,7 +534,7 @@ async fn download_optional_previous_secret(
     client: &SecretsManagerClient,
     secret_id: &str,
     key_kind: &str,
-) -> Result<Option<String>, SharesDecodingError> {
+) -> Result<Option<Zeroizing<String>>, SharesDecodingError> {
     match download_secret_from_asm(client, secret_id, PREVIOUS_SECRET_LABEL).await {
         Ok(secret) => Ok(Some(secret)),
         Err(e) if e.is_resource_not_found() => {
@@ -520,7 +554,7 @@ async fn download_secret_from_asm(
     client: &SecretsManagerClient,
     secret_id: &str,
     version_stage: &str,
-) -> Result<String, SharesDecodingError> {
+) -> Result<Zeroizing<String>, SharesDecodingError> {
     tracing::info!(
         secret_id = %secret_id,
         version_stage = %version_stage,
@@ -536,7 +570,7 @@ async fn download_secret_from_asm(
         .await
     {
         Ok(secret_key_output) => match secret_key_output.secret_string {
-            Some(data) => Ok(data),
+            Some(data) => Ok(Zeroizing::new(data)),
             None => Err(SharesDecodingError::SecretStringNotFound),
         },
         Err(e) => Err(e.into()),
@@ -1022,21 +1056,37 @@ mod tests {
 
     type MockSecretMap = BTreeMap<(String, String), MockSecretResponse>;
 
+    #[test]
+    fn decrypted_share_debug_omits_plaintext() {
+        let share = DecryptedShare {
+            plaintext: b"super-secret-biometric-share".to_vec(),
+            scheme: DecryptionScheme::QuantumBox,
+            key_stage: KeyStage::Current,
+        };
+        let rendered = format!("{share:?}");
+        assert_eq!(
+            rendered,
+            "DecryptedShare { scheme: QuantumBox, key_stage: Current, plaintext_len: 28, .. }"
+        );
+        assert!(!rendered.contains("super-secret"));
+    }
+
+    fn extract_json_string_field(body: &str, field: &str) -> Option<String> {
+        let needle = format!("\"{field}\"");
+        let after_key = body.split_once(&needle)?.1.trim_start();
+        let after_colon = after_key.strip_prefix(':')?.trim_start();
+        let after_quote = after_colon.strip_prefix('"')?;
+        let (value, _) = after_quote.split_once('"')?;
+        Some(value.to_string())
+    }
+
     async fn mock_asm_handler(
         State(secrets): State<Arc<MockSecretMap>>,
         body: Bytes,
     ) -> impl IntoResponse {
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-        let secret_id = body
-            .get("SecretId")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let version_stage = body
-            .get("VersionStage")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
+        let body_str = std::str::from_utf8(&body).unwrap_or_default();
+        let secret_id = extract_json_string_field(body_str, "SecretId").unwrap_or_default();
+        let version_stage = extract_json_string_field(body_str, "VersionStage").unwrap_or_default();
 
         match secrets.get(&(secret_id, version_stage)) {
             Some(MockSecretResponse::Ok(secret)) => (
