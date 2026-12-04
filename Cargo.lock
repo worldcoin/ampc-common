@@ -210,6 +210,7 @@ dependencies = [
  "itertools 0.13.0",
  "metrics",
  "pprof",
+ "quantum-box",
  "reqwest",
  "serde",
  "serde_json",

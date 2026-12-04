@@ -29,10 +29,14 @@ uuid = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
 alkali = { workspace = true }
+quantum-box = { workspace = true }
 zeroize = "1.8.1"
 thiserror = { workspace = true }
 metrics = "0.24.0"
 pprof = { version = "0.15.0", features = ["flamegraph", "prost-codec"], optional = true }
+
+[dev-dependencies]
+aws-sdk-secretsmanager = { workspace = true, features = ["default-https-client", "rt-tokio"] }
 
 [lib]
 name = "ampc_server_utils"
