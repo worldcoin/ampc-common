@@ -18,8 +18,6 @@ alkali = { workspace = true }
 hex.workspace = true
 quantum-box = "=0.2.0"
 rand.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 sha2 = "0.10"
 zeroize = "1"
 tokio = { workspace = true }
