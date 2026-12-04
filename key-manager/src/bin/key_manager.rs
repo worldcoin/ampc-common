@@ -368,28 +368,26 @@ async fn download_key_from_asm(
     client: &SecretsManagerClient,
     secret_id: &str,
     version_stage: &str,
-) -> Result<GetSecretValueOutput, Box<SecretsManagerError>> {
-    client
+) -> Result<GetSecretValueOutput, SecretsManagerError> {
+    Ok(client
         .get_secret_value()
         .secret_id(secret_id)
         .version_stage(version_stage)
         .send()
-        .await
-        .map_err(|e| Box::new(e.into()))
+        .await?)
 }
 
 async fn upload_private_key_to_asm(
     client: &SecretsManagerClient,
     secret_id: &str,
     content: &str,
-) -> Result<PutSecretValueOutput, Box<SecretsManagerError>> {
-    client
+) -> Result<PutSecretValueOutput, SecretsManagerError> {
+    Ok(client
         .put_secret_value()
         .secret_string(content)
         .secret_id(secret_id)
         .send()
-        .await
-        .map_err(|e| Box::new(e.into()))
+        .await?)
 }
 
 async fn upload_public_key_to_s3(
@@ -397,15 +395,14 @@ async fn upload_public_key_to_s3(
     bucket: &str,
     key: &str,
     content: &str,
-) -> Result<PutObjectOutput, Box<S3Error>> {
-    client
+) -> Result<PutObjectOutput, S3Error> {
+    Ok(client
         .put_object()
         .bucket(bucket)
         .key(key)
         .body(content.to_string().into_bytes().into())
         .send()
-        .await
-        .map_err(|e| Box::new(e.into()))
+        .await?)
 }
 
 // tests
