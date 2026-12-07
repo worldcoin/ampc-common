@@ -138,6 +138,7 @@ dependencies = [
  "rand_chacha",
  "rand_distr",
  "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "serial_test",
