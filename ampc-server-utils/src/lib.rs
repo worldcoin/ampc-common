@@ -23,6 +23,7 @@ pub use decryption::{
     decrypt_binary_share, decrypt_binary_share_with_info, decrypt_share, DecryptedShare,
     DecryptionScheme, KeyStage, QuantumBoxKeyPair, QuantumBoxKeyPairs, QuantumBoxOpenOutcome,
     SharesDecodingError, SharesEncryptionKeyPair, SharesEncryptionKeyPairs,
+    DEFAULT_KEY_LOAD_TIMEOUT,
 };
 pub use server_coordination::{
     get_check_addresses, get_others_sync_state, init_heartbeat_task, set_node_ready,

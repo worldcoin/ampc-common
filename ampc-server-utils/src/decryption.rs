@@ -9,7 +9,7 @@ use aws_sdk_secretsmanager::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use eyre::Result;
 use serde::de::DeserializeOwned;
-use std::{fmt, string::FromUtf8Error};
+use std::{fmt, string::FromUtf8Error, time::Duration};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -17,6 +17,10 @@ const CURRENT_SECRET_LABEL: &str = "AWSCURRENT";
 const PREVIOUS_SECRET_LABEL: &str = "AWSPREVIOUS";
 const QUANTUM_BOX_SEED_LENGTH: usize = 32;
 const MAX_ROTATION_RELOAD_ATTEMPTS: usize = 3;
+
+/// Default wall-clock deadline for a full Secrets Manager key load
+/// (covering all `GetSecretValue` calls and rotation reloads).
+pub const DEFAULT_KEY_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Encryption scheme used to decrypt a share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,8 @@ pub enum SharesDecodingError {
     ShareParsingError(String),
     #[error("Secret rotated concurrently during load")]
     SecretRotationInProgress,
+    #[error("Timed out loading keys from Secrets Manager after {0:?}")]
+    KeyLoadTimeout(Duration),
 }
 
 impl From<SdkError<GetSecretValueError>> for SharesDecodingError {
@@ -160,6 +166,36 @@ impl SharesEncryptionKeyPairs {
         service_name: &str,
         party_id: usize,
     ) -> Result<Self, SharesDecodingError> {
+        Self::from_storage_ecdh_with_timeout(
+            client,
+            environment,
+            service_name,
+            party_id,
+            DEFAULT_KEY_LOAD_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn from_storage_ecdh_with_timeout(
+        client: SecretsManagerClient,
+        environment: &str,
+        service_name: &str,
+        party_id: usize,
+        timeout: Duration,
+    ) -> Result<Self, SharesDecodingError> {
+        with_key_load_timeout(
+            timeout,
+            Self::load_ecdh_from_storage(client, environment, service_name, party_id),
+        )
+        .await
+    }
+
+    async fn load_ecdh_from_storage(
+        client: SecretsManagerClient,
+        environment: &str,
+        service_name: &str,
+        party_id: usize,
+    ) -> Result<Self, SharesDecodingError> {
         let ecdh_secret_id = ecdh_private_key_secret_id(environment, service_name, party_id);
         let Some((current_sk_b64_string, previous_sk_b64_string)) =
             download_current_and_previous_secrets(&client, &ecdh_secret_id, "ECDH", true).await?
@@ -178,6 +214,9 @@ impl SharesEncryptionKeyPairs {
     /// When `require_quantum_box` is `false` and the Quantum Box secret does not
     /// exist (`ResourceNotFoundException`), this logs a warning and continues with
     /// legacy ECDH keys only; non-`ResourceNotFoundException` errors always fail.
+    ///
+    /// The full key load (both ECDH and Quantum Box secrets) is bounded by
+    /// [`DEFAULT_KEY_LOAD_TIMEOUT`].
     pub async fn from_storage_with_quantum_box(
         ecdh_client: SecretsManagerClient,
         quantum_box_client: SecretsManagerClient,
@@ -186,18 +225,43 @@ impl SharesEncryptionKeyPairs {
         party_id: usize,
         require_quantum_box: bool,
     ) -> Result<Self, SharesDecodingError> {
-        let key_pairs =
-            Self::from_storage(ecdh_client, environment, service_name, party_id).await?;
-        let quantum_box_key_pairs = QuantumBoxKeyPairs::from_storage(
+        Self::from_storage_with_timeout(
+            ecdh_client,
             quantum_box_client,
             environment,
             service_name,
             party_id,
             require_quantum_box,
+            DEFAULT_KEY_LOAD_TIMEOUT,
         )
-        .await?;
+        .await
+    }
 
-        Ok(key_pairs.with_quantum_box_key_pairs(quantum_box_key_pairs))
+    async fn from_storage_with_timeout(
+        ecdh_client: SecretsManagerClient,
+        quantum_box_client: SecretsManagerClient,
+        environment: &str,
+        service_name: &str,
+        party_id: usize,
+        require_quantum_box: bool,
+        timeout: Duration,
+    ) -> Result<Self, SharesDecodingError> {
+        with_key_load_timeout(timeout, async {
+            let key_pairs =
+                Self::load_ecdh_from_storage(ecdh_client, environment, service_name, party_id)
+                    .await?;
+            let quantum_box_key_pairs = QuantumBoxKeyPairs::load_from_storage(
+                quantum_box_client,
+                environment,
+                service_name,
+                party_id,
+                require_quantum_box,
+            )
+            .await?;
+
+            Ok(key_pairs.with_quantum_box_key_pairs(quantum_box_key_pairs))
+        })
+        .await
     }
 
     pub fn from_b64_private_key_strings(
@@ -276,7 +340,42 @@ impl Drop for QuantumBoxKeyPairs {
 impl QuantumBoxKeyPairs {
     /// Load Quantum Box decryption keys from AWS Secrets Manager at
     /// `{environment}/{service_name}/quantum-box-private-key-{party_id}`.
+    ///
+    /// Bounded by [`DEFAULT_KEY_LOAD_TIMEOUT`].
     pub async fn from_storage(
+        client: SecretsManagerClient,
+        environment: &str,
+        service_name: &str,
+        party_id: usize,
+        required: bool,
+    ) -> Result<Option<Self>, SharesDecodingError> {
+        Self::from_storage_with_timeout(
+            client,
+            environment,
+            service_name,
+            party_id,
+            required,
+            DEFAULT_KEY_LOAD_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn from_storage_with_timeout(
+        client: SecretsManagerClient,
+        environment: &str,
+        service_name: &str,
+        party_id: usize,
+        required: bool,
+        timeout: Duration,
+    ) -> Result<Option<Self>, SharesDecodingError> {
+        with_key_load_timeout(
+            timeout,
+            Self::load_from_storage(client, environment, service_name, party_id, required),
+        )
+        .await
+    }
+
+    async fn load_from_storage(
         client: SecretsManagerClient,
         environment: &str,
         service_name: &str,
@@ -519,6 +618,19 @@ fn quantum_box_private_key_secret_id(env: &str, service_name: &str, party_id: us
 
 type LoadedSecretPair = (Zeroizing<String>, Option<Zeroizing<String>>);
 
+async fn with_key_load_timeout<T, F>(timeout: Duration, fut: F) -> Result<T, SharesDecodingError>
+where
+    F: std::future::Future<Output = Result<T, SharesDecodingError>>,
+{
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        tracing::error!(
+            timeout_secs = timeout.as_secs_f64(),
+            "Timed out loading share encryption keys from Secrets Manager"
+        );
+        SharesDecodingError::KeyLoadTimeout(timeout)
+    })?
+}
+
 /// Download `AWSCURRENT` and optional `AWSPREVIOUS` for `secret_id` from one
 /// consistent rotation view.
 ///
@@ -669,12 +781,15 @@ pub fn decrypt_binary_share(
 
 /// Decrypt a binary share and return the decrypted bytes along with the scheme
 /// and key version stage that succeeded.
+///
+/// When Quantum Box keys are configured and the ciphertext matches Quantum Box
+/// framing, failure to open with the configured Quantum Box keys returns
+/// [`SharesDecodingError::QuantumBoxOpenError`] immediately without falling
+/// back to legacy ECDH.
 pub fn decrypt_binary_share_with_info(
     share_bytes: &[u8],
     key_pairs: &SharesEncryptionKeyPairs,
 ) -> Result<DecryptedShare, SharesDecodingError> {
-    let mut quantum_box_open_failed = false;
-
     if let Some(qb_keys) = &key_pairs.quantum_box_key_pairs {
         match qb_keys.try_open(share_bytes) {
             QuantumBoxOpenOutcome::Opened {
@@ -695,32 +810,23 @@ pub fn decrypt_binary_share_with_info(
             }
             QuantumBoxOpenOutcome::NotQuantumBox => {}
             QuantumBoxOpenOutcome::OpenFailed => {
-                quantum_box_open_failed = true;
+                return Err(SharesDecodingError::QuantumBoxOpenError);
             }
         }
     }
 
-    match decrypt_legacy_sealed_box(share_bytes, key_pairs) {
-        Ok((plaintext, key_stage)) => {
-            metrics::counter!(
-                "share_decryption",
-                "scheme" => DecryptionScheme::Ecdh.as_str(),
-                "key_stage" => key_stage.as_str(),
-            )
-            .increment(1);
-            Ok(DecryptedShare {
-                plaintext,
-                scheme: DecryptionScheme::Ecdh,
-                key_stage,
-            })
-        }
-        Err(SharesDecodingError::SealedBoxOpenError | SharesDecodingError::PreviousKeyNotFound)
-            if quantum_box_open_failed =>
-        {
-            Err(SharesDecodingError::QuantumBoxOpenError)
-        }
-        Err(e) => Err(e),
-    }
+    let (plaintext, key_stage) = decrypt_legacy_sealed_box(share_bytes, key_pairs)?;
+    metrics::counter!(
+        "share_decryption",
+        "scheme" => DecryptionScheme::Ecdh.as_str(),
+        "key_stage" => key_stage.as_str(),
+    )
+    .increment(1);
+    Ok(DecryptedShare {
+        plaintext,
+        scheme: DecryptionScheme::Ecdh,
+        key_stage,
+    })
 }
 
 fn decrypt_legacy_sealed_box(
@@ -1651,5 +1757,107 @@ mod tests {
         assert!(matches!(err, SharesDecodingError::SecretRotationInProgress));
 
         handle.abort();
+    }
+
+    #[test]
+    fn recognized_quantum_box_open_failure_returns_immediately_without_ecdh_fallback() {
+        let ecdh_current = Keypair::generate().unwrap();
+        let qb_keys =
+            QuantumBoxKeyPairs::from_b64_seed_strings(STANDARD.encode([0x33u8; 32]), None).unwrap();
+        let key_pairs = SharesEncryptionKeyPairs::from_b64_private_key_strings(
+            STANDARD.encode(ecdh_current.private_key.as_ref()),
+            String::new(),
+        )
+        .unwrap()
+        .with_quantum_box_key_pairs(Some(qb_keys));
+
+        // Recognized Quantum Box ciphertext sealed to an unrelated key must fail with
+        // QuantumBoxOpenError immediately (not PreviousKeyNotFound / SealedBoxOpenError).
+        let unrelated_qb_pk = quantum_box::SecretKey::from_seed(&[0x44u8; 32]).public_key();
+        let wrong_qb_ct = quantum_box::PublicKey::seal(&unrelated_qb_pk, MESSAGE, None).unwrap();
+        let err = decrypt_binary_share_with_info(&wrong_qb_ct, &key_pairs).unwrap_err();
+        assert!(matches!(err, SharesDecodingError::QuantumBoxOpenError));
+    }
+
+    async fn start_stalling_asm_server() -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/",
+            post(|| async {
+                std::future::pending::<StatusCode>().await;
+                StatusCode::OK
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn from_storage_times_out_when_secrets_manager_stalls() {
+        let (stalling_url, stalling_handle) = start_stalling_asm_server().await;
+        let stalling_client = mock_secrets_manager_client(&stalling_url, "eu-north-1");
+        let deadline = Duration::from_millis(150);
+
+        let err = SharesEncryptionKeyPairs::from_storage_ecdh_with_timeout(
+            stalling_client.clone(),
+            "stage",
+            "iris-mpc",
+            0,
+            deadline,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharesDecodingError::KeyLoadTimeout(d) if d == deadline));
+
+        let qb_err = QuantumBoxKeyPairs::from_storage_with_timeout(
+            stalling_client,
+            "stage",
+            "iris-mpc",
+            0,
+            true,
+            deadline,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(qb_err, SharesDecodingError::KeyLoadTimeout(d) if d == deadline));
+
+        stalling_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn from_storage_with_quantum_box_applies_single_deadline_to_full_load() {
+        let mut ecdh_secrets = MockSecretMap::new();
+        ecdh_secrets.insert(
+            (
+                "stage/iris-mpc/ecdh-private-key-0".to_string(),
+                CURRENT_SECRET_LABEL.to_string(),
+            ),
+            MockSecretResponse::Ok(SECRET.to_string()),
+        );
+        let (ecdh_url, ecdh_handle) = start_mock_asm_server(ecdh_secrets).await;
+        let (stalling_url, stalling_handle) = start_stalling_asm_server().await;
+
+        let ecdh_client = mock_secrets_manager_client(&ecdh_url, "eu-north-1");
+        let qb_client = mock_secrets_manager_client(&stalling_url, "eu-central-1");
+        let deadline = Duration::from_millis(150);
+
+        let err = SharesEncryptionKeyPairs::from_storage_with_timeout(
+            ecdh_client,
+            qb_client,
+            "stage",
+            "iris-mpc",
+            0,
+            true,
+            deadline,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SharesDecodingError::KeyLoadTimeout(d) if d == deadline));
+
+        ecdh_handle.abort();
+        stalling_handle.abort();
     }
 }
