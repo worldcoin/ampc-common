@@ -549,14 +549,24 @@ impl SharesEncryptionKeyPair {
     fn from_b64_private_key_zeroizing(sk: Zeroizing<String>) -> Result<Self, SharesDecodingError> {
         // Parse the secret string - it might be JSON with a "private-key" field
         let sk_b64 = if sk.trim().starts_with('{') {
-            let json: serde_json::Value =
+            #[derive(serde::Deserialize)]
+            struct WrappedPrivateKey {
+                #[serde(rename = "private-key", deserialize_with = "deserialize_private_key")]
+                private_key: Zeroizing<String>,
+            }
+
+            fn deserialize_private_key<'de, D>(
+                deserializer: D,
+            ) -> Result<Zeroizing<String>, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                serde::Deserialize::deserialize(deserializer).map(Zeroizing::new)
+            }
+
+            let wrapped: WrappedPrivateKey =
                 serde_json::from_str(&sk).map_err(|_| SharesDecodingError::ParsingKeyError)?;
-            Zeroizing::new(
-                json.get("private-key")
-                    .and_then(|v| v.as_str())
-                    .ok_or(SharesDecodingError::ParsingKeyError)?
-                    .to_string(),
-            )
+            wrapped.private_key
         } else {
             sk
         };
@@ -906,6 +916,28 @@ mod tests {
         let wrapped = serde_json::json!({ "private-key": SECRET }).to_string();
         let key = SharesEncryptionKeyPair::from_b64_private_key_string(wrapped).unwrap();
         assert_eq!(STANDARD.encode(key.public_key()), PUBLIC);
+    }
+
+    #[test]
+    fn supports_escaped_json_wrapped_ecdh_private_key() {
+        let escaped = SECRET.replace('=', r"\u003d");
+        let wrapped = format!(r#"{{"private-key":"{escaped}","version":1}}"#);
+        let key = SharesEncryptionKeyPair::from_b64_private_key_string(wrapped).unwrap();
+        assert_eq!(STANDARD.encode(key.public_key()), PUBLIC);
+    }
+
+    #[test]
+    fn rejects_invalid_json_wrapped_ecdh_private_keys() {
+        for wrapped in [
+            r#"{"other-key":"unused"}"#.to_owned(),
+            r#"{"private-key":123}"#.to_owned(),
+            format!(r#"{{"private-key":"{SECRET}"}} trailing"#),
+        ] {
+            assert!(matches!(
+                SharesEncryptionKeyPair::from_b64_private_key_string(wrapped),
+                Err(SharesDecodingError::ParsingKeyError)
+            ));
+        }
     }
 
     #[test]
