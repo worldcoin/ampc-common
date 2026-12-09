@@ -25,6 +25,7 @@ base64 = "0.22.1"
 eyre = "0.6"
 thiserror = "2"
 rand = "0.8"
+quantum-box = "=0.2.0"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 alkali = "0.3.0"
 tokio = { version = "1.40", features = ["full", "rt-multi-thread"] }

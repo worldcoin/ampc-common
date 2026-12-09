@@ -25,7 +25,7 @@ spec:
   - name: github-secret
 ```
 
-Execute the key rotation command **twice**:
+Execute the key rotation command **once** (the decryption reader accepts a missing `AWSPREVIOUS` on initial provisioning, and a single rotation on subsequent updates keeps the outgoing key in `AWSPREVIOUS` so queued shares and replay remain decryptable; running `rotate` twice evicts the outgoing key):
 
 ```bash
 kubectl exec -n <your-namespace> -it temporary-key-manager -- key-manager \
