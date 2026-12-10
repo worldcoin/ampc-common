@@ -451,8 +451,10 @@ impl AnonStatsStore {
         origin: AnonStatsOrigin,
         operation: AnonStatsOperation,
     ) -> Result<()> {
+        // PostgreSQL allows 65_535 bind parameters per statement.
+        const POSTGRES_MAX_BIND_PARAMS: usize = u16::MAX as usize;
         const BINDS_PER_ROW: usize = 7;
-        const MAX_ROWS_PER_INSERT: usize = u16::MAX as usize / BINDS_PER_ROW;
+        const MAX_ROWS_PER_INSERT: usize = POSTGRES_MAX_BIND_PARAMS / BINDS_PER_ROW;
 
         tracing::info!(
             "Inserting {} anon stats into table {}",
