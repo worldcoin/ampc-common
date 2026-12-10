@@ -451,6 +451,9 @@ impl AnonStatsStore {
         origin: AnonStatsOrigin,
         operation: AnonStatsOperation,
     ) -> Result<()> {
+        const BINDS_PER_ROW: usize = 7;
+        const MAX_ROWS_PER_INSERT: usize = u16::MAX as usize / BINDS_PER_ROW;
+
         tracing::info!(
             "Inserting {} anon stats into table {}",
             anon_stats.len(),
@@ -463,7 +466,7 @@ impl AnonStatsStore {
         let origin = i16::from(origin);
         let operation = i16::from(operation);
         let mut tx = self.pool.begin().await?;
-        for chunk in anon_stats.chunks(Self::ANON_STATS_INSERT_BATCH_SIZE) {
+        for chunk in anon_stats.chunks(MAX_ROWS_PER_INSERT) {
             let mapped_chunk = chunk.iter().map(
                 |(
                     id,
