@@ -424,11 +424,8 @@ impl QuantumBoxKeyPairs {
         })
     }
 
-    pub fn try_open(&self, code: &[u8]) -> QuantumBoxOpenOutcome {
-        self.try_open_with_info(code, None)
-    }
-
-    fn try_open_with_info(&self, code: &[u8], info: Option<&[u8]>) -> QuantumBoxOpenOutcome {
+    /// Open with the sealer's exact HPKE context, using `&[]` for empty context.
+    pub fn try_open(&self, code: &[u8], info: &[u8]) -> QuantumBoxOpenOutcome {
         match self.current_key_pair.try_unseal_with_info(code, info) {
             Ok(plaintext) => QuantumBoxOpenOutcome::Opened {
                 plaintext,
@@ -512,18 +509,18 @@ impl QuantumBoxKeyPair {
     }
 
     pub fn try_unseal(&self, code: &[u8]) -> Result<Vec<u8>, quantum_box::Error> {
-        self.try_unseal_with_info(code, None)
+        self.try_unseal_with_info(code, &[])
     }
 
     fn try_unseal_with_info(
         &self,
         code: &[u8],
-        info: Option<&[u8]>,
+        info: &[u8],
     ) -> Result<Vec<u8>, quantum_box::Error> {
         let Some(secret_key) = self.secret_key.as_ref() else {
             return Err(quantum_box::Error::Unseal);
         };
-        quantum_box::SecretKey::unseal(secret_key, code, info)
+        quantum_box::SecretKey::unseal(secret_key, code, Some(info))
     }
 }
 
@@ -829,7 +826,7 @@ pub fn decrypt_binary_share_with_quantum_box_info(
     quantum_box_info: Option<&[u8]>,
 ) -> Result<DecryptedShare, SharesDecodingError> {
     if let Some(qb_keys) = &key_pairs.quantum_box_key_pairs {
-        match qb_keys.try_open_with_info(share_bytes, quantum_box_info) {
+        match qb_keys.try_open(share_bytes, quantum_box_info.unwrap_or_default()) {
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage,
@@ -1737,14 +1734,14 @@ mod tests {
         let ct_a = quantum_box::PublicKey::seal(&pk_a, MESSAGE, None).unwrap();
 
         assert!(matches!(
-            qb_keys.try_open(&ct_b),
+            qb_keys.try_open(&ct_b, &[]),
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Current,
             } if plaintext == MESSAGE
         ));
         assert!(matches!(
-            qb_keys.try_open(&ct_a),
+            qb_keys.try_open(&ct_a, &[]),
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Previous,
@@ -1821,14 +1818,14 @@ mod tests {
         let ct_b = quantum_box::PublicKey::seal(&pk_b, MESSAGE, None).unwrap();
 
         assert!(matches!(
-            qb_keys.try_open(&ct_c),
+            qb_keys.try_open(&ct_c, &[]),
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Current,
             } if plaintext == MESSAGE
         ));
         assert!(matches!(
-            qb_keys.try_open(&ct_b),
+            qb_keys.try_open(&ct_b, &[]),
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Previous,
