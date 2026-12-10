@@ -424,8 +424,9 @@ impl QuantumBoxKeyPairs {
         })
     }
 
-    pub fn try_open(&self, code: &[u8]) -> QuantumBoxOpenOutcome {
-        match self.current_key_pair.try_unseal(code) {
+    /// Open with the sealer's exact HPKE context, using `&[]` for empty context.
+    pub fn try_open(&self, code: &[u8], info: &[u8]) -> QuantumBoxOpenOutcome {
+        match self.current_key_pair.try_unseal(code, info) {
             Ok(plaintext) => QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Current,
@@ -438,7 +439,7 @@ impl QuantumBoxKeyPairs {
             ) => QuantumBoxOpenOutcome::NotQuantumBox,
             Err(_) => {
                 if let Some(previous) = &self.previous_key_pair {
-                    if let Ok(plaintext) = previous.try_unseal(code) {
+                    if let Ok(plaintext) = previous.try_unseal(code, info) {
                         return QuantumBoxOpenOutcome::Opened {
                             plaintext,
                             key_stage: KeyStage::Previous,
@@ -502,16 +503,21 @@ impl QuantumBoxKeyPair {
             .ok_or(SharesDecodingError::PrivateKeyNotFound)
     }
 
-    pub fn open_quantum_box(&self, code: &[u8]) -> Result<Vec<u8>, SharesDecodingError> {
-        self.try_unseal(code)
+    /// Open with the sealer's exact HPKE context, using `&[]` for empty context.
+    pub fn open_quantum_box(
+        &self,
+        code: &[u8],
+        info: &[u8],
+    ) -> Result<Vec<u8>, SharesDecodingError> {
+        self.try_unseal(code, info)
             .map_err(|_| SharesDecodingError::QuantumBoxOpenError)
     }
 
-    pub fn try_unseal(&self, code: &[u8]) -> Result<Vec<u8>, quantum_box::Error> {
+    fn try_unseal(&self, code: &[u8], info: &[u8]) -> Result<Vec<u8>, quantum_box::Error> {
         let Some(secret_key) = self.secret_key.as_ref() else {
             return Err(quantum_box::Error::Unseal);
         };
-        quantum_box::SecretKey::unseal(secret_key, code, None)
+        quantum_box::SecretKey::unseal(secret_key, code, Some(info))
     }
 }
 
@@ -755,16 +761,18 @@ async fn download_secret_from_asm(
 /// # Arguments
 /// * `encrypted_share_b64` - Base64-encoded encrypted share
 /// * `key_pairs` - Encryption key pairs (legacy ECDH and optional Quantum Box)
+/// * `quantum_box_info` - The sealer's HPKE context bytes, or `&[]` for empty context
 pub fn decrypt_share<T: DeserializeOwned>(
     encrypted_share_b64: String,
     key_pairs: &SharesEncryptionKeyPairs,
+    quantum_box_info: &[u8],
 ) -> Result<T, SharesDecodingError> {
     // Base64 decode the encrypted share
     let share_bytes = STANDARD
         .decode(encrypted_share_b64.as_bytes())
         .map_err(|_| SharesDecodingError::Base64DecodeError)?;
 
-    let decrypted_bytes = decrypt_binary_share(share_bytes, key_pairs)?;
+    let decrypted_bytes = decrypt_binary_share(share_bytes, key_pairs, quantum_box_info)?;
 
     // Parse the decrypted JSON string
     let json_string = String::from_utf8(decrypted_bytes)
@@ -782,26 +790,34 @@ pub fn decrypt_share<T: DeserializeOwned>(
 ///
 /// Supports Quantum Box decryption (when configured) with automatic fallback
 /// to legacy Curve25519 sealed-box decryption during migration.
+/// Use the sealer's HPKE context bytes, or `&[]` for empty context.
 pub fn decrypt_binary_share(
     share_bytes: Vec<u8>,
     key_pairs: &SharesEncryptionKeyPairs,
+    quantum_box_info: &[u8],
 ) -> Result<Vec<u8>, SharesDecodingError> {
-    decrypt_binary_share_with_info(&share_bytes, key_pairs).map(|d| d.plaintext)
+    decrypt_binary_share_with_info(&share_bytes, key_pairs, quantum_box_info).map(|d| d.plaintext)
 }
 
-/// Decrypt a binary share and return the decrypted bytes along with the scheme
-/// and key version stage that succeeded.
+/// Decrypt a binary share with caller-supplied Quantum Box HPKE `info`, and
+/// return the plaintext, scheme, and key version stage that succeeded.
+///
+/// Use the same public protocol context bytes supplied by the sealer. The context
+/// applies to both Quantum Box key stages. Pass `&[]` for an empty context.
+/// Keep the context within the Quantum Box size limit, including during legacy
+/// ECDH coexistence.
 ///
 /// When Quantum Box keys are configured and the ciphertext matches Quantum Box
 /// framing, failure to open with the configured Quantum Box keys returns
 /// [`SharesDecodingError::QuantumBoxOpenError`] immediately without falling
-/// back to legacy ECDH.
+/// back to an empty context or legacy ECDH.
 pub fn decrypt_binary_share_with_info(
     share_bytes: &[u8],
     key_pairs: &SharesEncryptionKeyPairs,
+    quantum_box_info: &[u8],
 ) -> Result<DecryptedShare, SharesDecodingError> {
     if let Some(qb_keys) = &key_pairs.quantum_box_key_pairs {
-        match qb_keys.try_open(share_bytes) {
+        match qb_keys.try_open(share_bytes, quantum_box_info) {
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage,
@@ -995,8 +1011,8 @@ mod tests {
                 .expect("failed to build key pairs");
         let plaintext = b"hello binary share".to_vec();
         let ciphertext = seal_for(&plaintext, &current.public_key);
-        let decrypted =
-            decrypt_binary_share_with_info(&ciphertext, &key_pairs).expect("decryption failed");
+        let decrypted = decrypt_binary_share_with_info(&ciphertext, &key_pairs, &[])
+            .expect("decryption failed");
         assert_eq!(decrypted.plaintext, plaintext);
         assert_eq!(decrypted.scheme, DecryptionScheme::Ecdh);
         assert_eq!(decrypted.key_stage, KeyStage::Current);
@@ -1014,8 +1030,8 @@ mod tests {
         let plaintext = b"sealed with the previous key".to_vec();
         let ciphertext = seal_for(&plaintext, &previous.public_key);
 
-        let decrypted =
-            decrypt_binary_share_with_info(&ciphertext, &key_pairs).expect("decryption failed");
+        let decrypted = decrypt_binary_share_with_info(&ciphertext, &key_pairs, &[])
+            .expect("decryption failed");
         assert_eq!(decrypted.plaintext, plaintext);
         assert_eq!(decrypted.scheme, DecryptionScheme::Ecdh);
         assert_eq!(decrypted.key_stage, KeyStage::Previous);
@@ -1032,7 +1048,7 @@ mod tests {
         let key_pairs =
             SharesEncryptionKeyPairs::from_b64_private_key_strings(current_b64, String::new())
                 .expect("failed to build key pairs");
-        let err = decrypt_binary_share(ciphertext, &key_pairs).unwrap_err();
+        let err = decrypt_binary_share(ciphertext, &key_pairs, &[]).unwrap_err();
         assert!(matches!(err, SharesDecodingError::PreviousKeyNotFound));
     }
 
@@ -1047,7 +1063,7 @@ mod tests {
                 .expect("failed to build key pairs");
         let unrelated = Keypair::generate().unwrap();
         let ciphertext = seal_for(b"unopenable", &unrelated.public_key);
-        let err = decrypt_binary_share(ciphertext, &key_pairs).unwrap_err();
+        let err = decrypt_binary_share(ciphertext, &key_pairs, &[]).unwrap_err();
         assert!(matches!(err, SharesDecodingError::SealedBoxOpenError));
     }
 
@@ -1058,27 +1074,27 @@ mod tests {
         let pk = key.public_key().unwrap();
 
         let ciphertext = quantum_box::PublicKey::seal(&pk, MESSAGE, None).unwrap();
-        assert_eq!(key.open_quantum_box(&ciphertext).unwrap(), MESSAGE);
+        assert_eq!(key.open_quantum_box(&ciphertext, &[]).unwrap(), MESSAGE);
 
         // Empty plaintext round-trip.
         let empty_ct = quantum_box::PublicKey::seal(&pk, b"", None).unwrap();
-        assert_eq!(key.open_quantum_box(&empty_ct).unwrap(), b"");
+        assert_eq!(key.open_quantum_box(&empty_ct, &[]).unwrap(), b"");
 
         // Wrong key, tampered ciphertext, and truncated ciphertext fail.
         let wrong = QuantumBoxKeyPair::from_b64_seed_string(STANDARD.encode([9u8; 32])).unwrap();
         assert!(matches!(
-            wrong.open_quantum_box(&ciphertext),
+            wrong.open_quantum_box(&ciphertext, &[]),
             Err(SharesDecodingError::QuantumBoxOpenError)
         ));
         let mut tampered = ciphertext.clone();
         let last = tampered.len() - 1;
         tampered[last] ^= 1;
         assert!(matches!(
-            key.open_quantum_box(&tampered),
+            key.open_quantum_box(&tampered, &[]),
             Err(SharesDecodingError::QuantumBoxOpenError)
         ));
         assert!(matches!(
-            key.open_quantum_box(&ciphertext[..10]),
+            key.open_quantum_box(&ciphertext[..10], &[]),
             Err(SharesDecodingError::QuantumBoxOpenError)
         ));
 
@@ -1112,9 +1128,66 @@ mod tests {
             "QuantumBoxKeyPair { configured: false, .. }"
         );
         assert!(matches!(
-            key.open_quantum_box(&ciphertext),
+            key.open_quantum_box(&ciphertext, &[]),
             Err(SharesDecodingError::QuantumBoxOpenError)
         ));
+    }
+
+    #[test]
+    fn quantum_box_info_must_match_for_both_key_stages() {
+        const INFO: &[u8] = b"worldcoin/iris-share/v1";
+        let qb_keys = QuantumBoxKeyPairs::from_b64_seed_strings(
+            STANDARD.encode([0x11u8; 32]),
+            Some(STANDARD.encode([0x22u8; 32])),
+        )
+        .unwrap();
+        let public_keys = [
+            (
+                qb_keys.current_key_pair.public_key().unwrap(),
+                KeyStage::Current,
+            ),
+            (
+                qb_keys
+                    .previous_key_pair
+                    .as_ref()
+                    .unwrap()
+                    .public_key()
+                    .unwrap(),
+                KeyStage::Previous,
+            ),
+        ];
+        let key_pairs =
+            SharesEncryptionKeyPairs::from_b64_private_key_strings(SECRET.into(), SECRET.into())
+                .unwrap()
+                .with_quantum_box_key_pairs(Some(qb_keys));
+
+        for (public_key, key_stage) in public_keys {
+            let ciphertext =
+                quantum_box::PublicKey::seal(&public_key, MESSAGE, Some(INFO)).unwrap();
+            let opened = decrypt_binary_share_with_info(&ciphertext, &key_pairs, INFO).unwrap();
+            assert_eq!(opened.plaintext, MESSAGE);
+            assert_eq!(opened.scheme, DecryptionScheme::QuantumBox);
+            assert_eq!(opened.key_stage, key_stage);
+            assert!(matches!(
+                decrypt_binary_share_with_info(&ciphertext, &key_pairs, &[]),
+                Err(SharesDecodingError::QuantumBoxOpenError)
+            ));
+            assert!(matches!(
+                decrypt_binary_share_with_info(&ciphertext, &key_pairs, b"worldcoin/iris-share/v2"),
+                Err(SharesDecodingError::QuantumBoxOpenError)
+            ));
+
+            let empty_context = quantum_box::PublicKey::seal(&public_key, MESSAGE, None).unwrap();
+            assert!(matches!(
+                decrypt_binary_share_with_info(&empty_context, &key_pairs, INFO),
+                Err(SharesDecodingError::QuantumBoxOpenError)
+            ));
+        }
+
+        let legacy = STANDARD.decode(CIPHERTEXT).unwrap();
+        let opened = decrypt_binary_share_with_info(&legacy, &key_pairs, INFO).unwrap();
+        assert_eq!(opened.plaintext, MESSAGE);
+        assert_eq!(opened.scheme, DecryptionScheme::Ecdh);
     }
 
     #[test]
@@ -1143,28 +1216,28 @@ mod tests {
 
         // 1. Quantum Box current
         let qb_curr_ct = quantum_box::PublicKey::seal(&qb_current_pk, MESSAGE, None).unwrap();
-        let res = decrypt_binary_share_with_info(&qb_curr_ct, &key_pairs).unwrap();
+        let res = decrypt_binary_share_with_info(&qb_curr_ct, &key_pairs, &[]).unwrap();
         assert_eq!(res.plaintext, MESSAGE);
         assert_eq!(res.scheme, DecryptionScheme::QuantumBox);
         assert_eq!(res.key_stage, KeyStage::Current);
 
         // 2. Quantum Box previous
         let qb_prev_ct = quantum_box::PublicKey::seal(&qb_previous_pk, MESSAGE, None).unwrap();
-        let res = decrypt_binary_share_with_info(&qb_prev_ct, &key_pairs).unwrap();
+        let res = decrypt_binary_share_with_info(&qb_prev_ct, &key_pairs, &[]).unwrap();
         assert_eq!(res.plaintext, MESSAGE);
         assert_eq!(res.scheme, DecryptionScheme::QuantumBox);
         assert_eq!(res.key_stage, KeyStage::Previous);
 
         // 3. Legacy ECDH current
         let ecdh_curr_ct = seal_for(MESSAGE, &ecdh_current.public_key);
-        let res = decrypt_binary_share_with_info(&ecdh_curr_ct, &key_pairs).unwrap();
+        let res = decrypt_binary_share_with_info(&ecdh_curr_ct, &key_pairs, &[]).unwrap();
         assert_eq!(res.plaintext, MESSAGE);
         assert_eq!(res.scheme, DecryptionScheme::Ecdh);
         assert_eq!(res.key_stage, KeyStage::Current);
 
         // 4. Legacy ECDH previous
         let ecdh_prev_ct = seal_for(MESSAGE, &ecdh_previous.public_key);
-        let res = decrypt_binary_share_with_info(&ecdh_prev_ct, &key_pairs).unwrap();
+        let res = decrypt_binary_share_with_info(&ecdh_prev_ct, &key_pairs, &[]).unwrap();
         assert_eq!(res.plaintext, MESSAGE);
         assert_eq!(res.scheme, DecryptionScheme::Ecdh);
         assert_eq!(res.key_stage, KeyStage::Previous);
@@ -1173,7 +1246,7 @@ mod tests {
         let unrelated_qb_pk = quantum_box::SecretKey::from_seed(&[0x99u8; 32]).public_key();
         let wrong_qb_ct = quantum_box::PublicKey::seal(&unrelated_qb_pk, MESSAGE, None).unwrap();
         assert!(matches!(
-            decrypt_binary_share(wrong_qb_ct, &key_pairs),
+            decrypt_binary_share(wrong_qb_ct, &key_pairs, &[]),
             Err(SharesDecodingError::QuantumBoxOpenError)
         ));
 
@@ -1181,7 +1254,7 @@ mod tests {
         let unrelated_ecdh = Keypair::generate().unwrap();
         let wrong_ecdh_ct = seal_for(MESSAGE, &unrelated_ecdh.public_key);
         assert!(matches!(
-            decrypt_binary_share(wrong_ecdh_ct, &key_pairs),
+            decrypt_binary_share(wrong_ecdh_ct, &key_pairs, &[]),
             Err(SharesDecodingError::SealedBoxOpenError)
         ));
 
@@ -1194,8 +1267,9 @@ mod tests {
             value: "hello-qb".to_string(),
         };
         let json = serde_json::to_string(&share).unwrap();
-        let ct = quantum_box::PublicKey::seal(&qb_current_pk, json.as_bytes(), None).unwrap();
-        let decrypted: TestShare = decrypt_share(STANDARD.encode(ct), &key_pairs).unwrap();
+        let info = b"worldcoin/iris-share/v1";
+        let ct = quantum_box::PublicKey::seal(&qb_current_pk, json.as_bytes(), Some(info)).unwrap();
+        let decrypted: TestShare = decrypt_share(STANDARD.encode(ct), &key_pairs, info).unwrap();
         assert_eq!(decrypted, share);
     }
 
@@ -1390,7 +1464,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(decrypt_binary_share(curr_ct, &keys).unwrap(), MESSAGE);
+        assert_eq!(decrypt_binary_share(curr_ct, &keys, &[]).unwrap(), MESSAGE);
 
         let prev_pk = qb_keys
             .previous_key_pair
@@ -1399,7 +1473,7 @@ mod tests {
             .public_key()
             .unwrap();
         let prev_ct = quantum_box::PublicKey::seal(&prev_pk, MESSAGE, None).unwrap();
-        assert_eq!(decrypt_binary_share(prev_ct, &keys).unwrap(), MESSAGE);
+        assert_eq!(decrypt_binary_share(prev_ct, &keys, &[]).unwrap(), MESSAGE);
 
         ecdh_handle.abort();
         qb_handle.abort();
@@ -1645,14 +1719,14 @@ mod tests {
         let ct_a = quantum_box::PublicKey::seal(&pk_a, MESSAGE, None).unwrap();
 
         assert!(matches!(
-            qb_keys.try_open(&ct_b),
+            qb_keys.try_open(&ct_b, &[]),
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Current,
             } if plaintext == MESSAGE
         ));
         assert!(matches!(
-            qb_keys.try_open(&ct_a),
+            qb_keys.try_open(&ct_a, &[]),
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Previous,
@@ -1729,14 +1803,14 @@ mod tests {
         let ct_b = quantum_box::PublicKey::seal(&pk_b, MESSAGE, None).unwrap();
 
         assert!(matches!(
-            qb_keys.try_open(&ct_c),
+            qb_keys.try_open(&ct_c, &[]),
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Current,
             } if plaintext == MESSAGE
         ));
         assert!(matches!(
-            qb_keys.try_open(&ct_b),
+            qb_keys.try_open(&ct_b, &[]),
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Previous,
@@ -1807,7 +1881,7 @@ mod tests {
         // QuantumBoxOpenError immediately (not PreviousKeyNotFound / SealedBoxOpenError).
         let unrelated_qb_pk = quantum_box::SecretKey::from_seed(&[0x44u8; 32]).public_key();
         let wrong_qb_ct = quantum_box::PublicKey::seal(&unrelated_qb_pk, MESSAGE, None).unwrap();
-        let err = decrypt_binary_share_with_info(&wrong_qb_ct, &key_pairs).unwrap_err();
+        let err = decrypt_binary_share_with_info(&wrong_qb_ct, &key_pairs, &[]).unwrap_err();
         assert!(matches!(err, SharesDecodingError::QuantumBoxOpenError));
     }
 
