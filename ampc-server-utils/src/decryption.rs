@@ -426,7 +426,7 @@ impl QuantumBoxKeyPairs {
 
     /// Open with the sealer's exact HPKE context, using `&[]` for empty context.
     pub fn try_open(&self, code: &[u8], info: &[u8]) -> QuantumBoxOpenOutcome {
-        match self.current_key_pair.try_unseal_with_info(code, info) {
+        match self.current_key_pair.try_unseal(code, info) {
             Ok(plaintext) => QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Current,
@@ -439,7 +439,7 @@ impl QuantumBoxKeyPairs {
             ) => QuantumBoxOpenOutcome::NotQuantumBox,
             Err(_) => {
                 if let Some(previous) = &self.previous_key_pair {
-                    if let Ok(plaintext) = previous.try_unseal_with_info(code, info) {
+                    if let Ok(plaintext) = previous.try_unseal(code, info) {
                         return QuantumBoxOpenOutcome::Opened {
                             plaintext,
                             key_stage: KeyStage::Previous,
@@ -504,19 +504,11 @@ impl QuantumBoxKeyPair {
     }
 
     pub fn open_quantum_box(&self, code: &[u8]) -> Result<Vec<u8>, SharesDecodingError> {
-        self.try_unseal(code)
+        self.try_unseal(code, &[])
             .map_err(|_| SharesDecodingError::QuantumBoxOpenError)
     }
 
-    pub fn try_unseal(&self, code: &[u8]) -> Result<Vec<u8>, quantum_box::Error> {
-        self.try_unseal_with_info(code, &[])
-    }
-
-    fn try_unseal_with_info(
-        &self,
-        code: &[u8],
-        info: &[u8],
-    ) -> Result<Vec<u8>, quantum_box::Error> {
+    fn try_unseal(&self, code: &[u8], info: &[u8]) -> Result<Vec<u8>, quantum_box::Error> {
         let Some(secret_key) = self.secret_key.as_ref() else {
             return Err(quantum_box::Error::Unseal);
         };
