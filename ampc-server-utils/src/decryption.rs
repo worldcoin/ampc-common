@@ -425,7 +425,11 @@ impl QuantumBoxKeyPairs {
     }
 
     pub fn try_open(&self, code: &[u8]) -> QuantumBoxOpenOutcome {
-        match self.current_key_pair.try_unseal(code) {
+        self.try_open_with_info(code, None)
+    }
+
+    fn try_open_with_info(&self, code: &[u8], info: Option<&[u8]>) -> QuantumBoxOpenOutcome {
+        match self.current_key_pair.try_unseal_with_info(code, info) {
             Ok(plaintext) => QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage: KeyStage::Current,
@@ -438,7 +442,7 @@ impl QuantumBoxKeyPairs {
             ) => QuantumBoxOpenOutcome::NotQuantumBox,
             Err(_) => {
                 if let Some(previous) = &self.previous_key_pair {
-                    if let Ok(plaintext) = previous.try_unseal(code) {
+                    if let Ok(plaintext) = previous.try_unseal_with_info(code, info) {
                         return QuantumBoxOpenOutcome::Opened {
                             plaintext,
                             key_stage: KeyStage::Previous,
@@ -508,10 +512,18 @@ impl QuantumBoxKeyPair {
     }
 
     pub fn try_unseal(&self, code: &[u8]) -> Result<Vec<u8>, quantum_box::Error> {
+        self.try_unseal_with_info(code, None)
+    }
+
+    fn try_unseal_with_info(
+        &self,
+        code: &[u8],
+        info: Option<&[u8]>,
+    ) -> Result<Vec<u8>, quantum_box::Error> {
         let Some(secret_key) = self.secret_key.as_ref() else {
             return Err(quantum_box::Error::Unseal);
         };
-        quantum_box::SecretKey::unseal(secret_key, code, None)
+        quantum_box::SecretKey::unseal(secret_key, code, info)
     }
 }
 
@@ -791,17 +803,33 @@ pub fn decrypt_binary_share(
 
 /// Decrypt a binary share and return the decrypted bytes along with the scheme
 /// and key version stage that succeeded.
-///
-/// When Quantum Box keys are configured and the ciphertext matches Quantum Box
-/// framing, failure to open with the configured Quantum Box keys returns
-/// [`SharesDecodingError::QuantumBoxOpenError`] immediately without falling
-/// back to legacy ECDH.
+/// Quantum Box ciphertexts are opened with empty HPKE `info`.
 pub fn decrypt_binary_share_with_info(
     share_bytes: &[u8],
     key_pairs: &SharesEncryptionKeyPairs,
 ) -> Result<DecryptedShare, SharesDecodingError> {
+    decrypt_binary_share_with_quantum_box_info(share_bytes, key_pairs, None)
+}
+
+/// Decrypt a binary share with caller-supplied Quantum Box HPKE `info`, and
+/// return the plaintext, scheme, and key version stage that succeeded.
+///
+/// Use the same public protocol context bytes supplied by the sealer. The context
+/// applies to both Quantum Box key stages. Pass `None` for an empty context.
+/// Keep the context within the Quantum Box size limit, including during legacy
+/// ECDH coexistence.
+///
+/// When Quantum Box keys are configured and the ciphertext matches Quantum Box
+/// framing, failure to open with the configured Quantum Box keys returns
+/// [`SharesDecodingError::QuantumBoxOpenError`] immediately without falling
+/// back to an empty context or legacy ECDH.
+pub fn decrypt_binary_share_with_quantum_box_info(
+    share_bytes: &[u8],
+    key_pairs: &SharesEncryptionKeyPairs,
+    quantum_box_info: Option<&[u8]>,
+) -> Result<DecryptedShare, SharesDecodingError> {
     if let Some(qb_keys) = &key_pairs.quantum_box_key_pairs {
-        match qb_keys.try_open(share_bytes) {
+        match qb_keys.try_open_with_info(share_bytes, quantum_box_info) {
             QuantumBoxOpenOutcome::Opened {
                 plaintext,
                 key_stage,
@@ -1115,6 +1143,70 @@ mod tests {
             key.open_quantum_box(&ciphertext),
             Err(SharesDecodingError::QuantumBoxOpenError)
         ));
+    }
+
+    #[test]
+    fn quantum_box_info_must_match_for_both_key_stages() {
+        const INFO: &[u8] = b"worldcoin/iris-share/v1";
+        let qb_keys = QuantumBoxKeyPairs::from_b64_seed_strings(
+            STANDARD.encode([0x11u8; 32]),
+            Some(STANDARD.encode([0x22u8; 32])),
+        )
+        .unwrap();
+        let public_keys = [
+            (
+                qb_keys.current_key_pair.public_key().unwrap(),
+                KeyStage::Current,
+            ),
+            (
+                qb_keys
+                    .previous_key_pair
+                    .as_ref()
+                    .unwrap()
+                    .public_key()
+                    .unwrap(),
+                KeyStage::Previous,
+            ),
+        ];
+        let key_pairs =
+            SharesEncryptionKeyPairs::from_b64_private_key_strings(SECRET.into(), SECRET.into())
+                .unwrap()
+                .with_quantum_box_key_pairs(Some(qb_keys));
+
+        for (public_key, key_stage) in public_keys {
+            let ciphertext =
+                quantum_box::PublicKey::seal(&public_key, MESSAGE, Some(INFO)).unwrap();
+            let opened =
+                decrypt_binary_share_with_quantum_box_info(&ciphertext, &key_pairs, Some(INFO))
+                    .unwrap();
+            assert_eq!(opened.plaintext, MESSAGE);
+            assert_eq!(opened.scheme, DecryptionScheme::QuantumBox);
+            assert_eq!(opened.key_stage, key_stage);
+            assert!(matches!(
+                decrypt_binary_share_with_info(&ciphertext, &key_pairs),
+                Err(SharesDecodingError::QuantumBoxOpenError)
+            ));
+            assert!(matches!(
+                decrypt_binary_share_with_quantum_box_info(
+                    &ciphertext,
+                    &key_pairs,
+                    Some(b"worldcoin/iris-share/v2")
+                ),
+                Err(SharesDecodingError::QuantumBoxOpenError)
+            ));
+
+            let empty_context = quantum_box::PublicKey::seal(&public_key, MESSAGE, None).unwrap();
+            assert!(matches!(
+                decrypt_binary_share_with_quantum_box_info(&empty_context, &key_pairs, Some(INFO)),
+                Err(SharesDecodingError::QuantumBoxOpenError)
+            ));
+        }
+
+        let legacy = STANDARD.decode(CIPHERTEXT).unwrap();
+        let opened =
+            decrypt_binary_share_with_quantum_box_info(&legacy, &key_pairs, Some(INFO)).unwrap();
+        assert_eq!(opened.plaintext, MESSAGE);
+        assert_eq!(opened.scheme, DecryptionScheme::Ecdh);
     }
 
     #[test]
