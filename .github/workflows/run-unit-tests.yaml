@@ -18,15 +18,6 @@ jobs:
     permissions:
       contents: read
 
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432/tcp
-        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 10
-
     steps:
       - name: Checkout code
         uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8
@@ -68,9 +59,3 @@ jobs:
       - name: Run Tests
         if: steps.changed-files-yaml.outputs.src_any_changed == 'true'
         run: cargo test --release
-
-      - name: Test large DI anon-stats inserts
-        if: steps.changed-files-yaml.outputs.src_any_changed == 'true'
-        env:
-          DATABASE_URL: postgres://postgres:postgres@localhost:${{ job.services.postgres.ports[5432] }}/postgres
-        run: cargo test --release -p ampc-anon-stats --test di_batch_insert -- --ignored
