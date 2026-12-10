@@ -453,6 +453,8 @@ impl AnonStatsStore {
     ) -> Result<()> {
         // PostgreSQL allows 65_535 bind parameters per statement.
         const POSTGRES_MAX_BIND_PARAMS: usize = u16::MAX as usize;
+        // One bind each for match_id, bundle, origin, operation, sampling_rate,
+        // left_opposite_mirror_match, and right_opposite_mirror_match.
         const BINDS_PER_ROW: usize = 7;
         const MAX_ROWS_PER_INSERT: usize = POSTGRES_MAX_BIND_PARAMS / BINDS_PER_ROW;
 
