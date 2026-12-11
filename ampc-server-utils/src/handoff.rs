@@ -1,5 +1,35 @@
 use eyre::{ensure, Result};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum HandoffPhase {
+    Requested,
+    Draining,
+    Drained,
+    Activated,
+}
+
+impl HandoffPhase {
+    /// Decide whether the requested startup role is eligible under the latest durable handoff.
+    pub fn allows_startup(
+        self,
+        source: Uuid,
+        destination: Uuid,
+        deployment: Uuid,
+        candidate: bool,
+    ) -> bool {
+        match self {
+            Self::Requested if !candidate => deployment == source,
+            Self::Requested | Self::Draining | Self::Drained => {
+                candidate && deployment == destination
+            }
+            Self::Activated => !candidate && deployment == destination,
+        }
+    }
+}
 
 /// Identity fields reported by a party during a planned handoff.
 #[derive(Clone, Copy)]
@@ -43,6 +73,32 @@ impl HandoffPeerIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_roles_follow_the_recorded_handoff_phase() {
+        let source = Uuid::from_u128(1);
+        let destination = Uuid::from_u128(2);
+        let unrelated = Uuid::from_u128(3);
+        for (phase, active, candidate) in [
+            (HandoffPhase::Requested, Some(source), Some(destination)),
+            (HandoffPhase::Draining, None, Some(destination)),
+            (HandoffPhase::Drained, None, Some(destination)),
+            (HandoffPhase::Activated, Some(destination), None),
+        ] {
+            for deployment in [source, destination, unrelated] {
+                assert_eq!(
+                    phase.allows_startup(source, destination, deployment, false),
+                    active == Some(deployment),
+                    "{phase:?} active {deployment}"
+                );
+                assert_eq!(
+                    phase.allows_startup(source, destination, deployment, true),
+                    candidate == Some(deployment),
+                    "{phase:?} candidate {deployment}"
+                );
+            }
+        }
+    }
 
     fn cohort() -> [HandoffPeerIdentity; 3] {
         std::array::from_fn(|party_id| HandoffPeerIdentity {
