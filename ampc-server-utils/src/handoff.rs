@@ -82,9 +82,11 @@ mod tests {
         different_config[2].common_config = [2; 32];
         assert!(HandoffPeerIdentity::validate_cohort(&different_config).is_err());
 
-        let mut repeated_process = peers;
-        repeated_process[2].process = peers[1].process;
-        assert!(HandoffPeerIdentity::validate_cohort(&repeated_process).is_err());
+        for (first, second) in [(0, 1), (0, 2), (1, 2)] {
+            let mut repeated_process = peers;
+            repeated_process[second].process = peers[first].process;
+            assert!(HandoffPeerIdentity::validate_cohort(&repeated_process).is_err());
+        }
         Ok(())
     }
 }
