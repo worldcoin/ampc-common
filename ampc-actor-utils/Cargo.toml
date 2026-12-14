@@ -39,6 +39,7 @@ ripple_carry_adder = []
 aes_rng_prf = []
 
 [dev-dependencies]
+binius_field = { git = "https://github.com/IrreducibleOSS/binius.git", rev = "47675e19c86c0fb676f75437073a77af8e337938", default-features = false }
 tracing-test = "0.2"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 criterion = "0.8.1"

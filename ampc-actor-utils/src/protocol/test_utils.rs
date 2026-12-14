@@ -115,11 +115,36 @@ pub fn reconstruct_additive_shares<T: IntRing2k>(shares: &[RingElement<T>]) -> T
 }
 
 #[cfg(test)]
+mod rss5_mask;
+
+#[cfg(test)]
 pub(crate) mod rss5_boolean {
     use ampc_secret_sharing::shares::rss5::{slot_pair, RssShare};
     use ampc_secret_sharing::RingElement;
     use rand::Rng;
     use std::collections::BTreeMap;
+
+    /// One sender's contribution to 64 packed match bits. Each component is
+    /// assigned to the first of P0, P1, P2 that holds it.
+    pub fn aggregation_word(sender: usize, share: &RssShare<u64>) -> u64 {
+        assert!(
+            sender < 3,
+            "only P0, P1 and P2 contribute aggregation words"
+        );
+        let mut word = 0;
+        for (slot, component) in share.slots.iter().enumerate() {
+            // slot_pair returns the two excluded roles in ascending order.
+            let owner = match slot_pair(sender, slot) {
+                (0, 1) => 2,
+                (0, _) => 1,
+                _ => 0,
+            };
+            if sender == owner {
+                word ^= component.0;
+            }
+        }
+        word
+    }
 
     pub fn share(rng: &mut impl Rng, values: &[u64]) -> [Vec<RssShare<u64>>; 5] {
         let mut result: [Vec<RssShare<u64>>; 5] = std::array::from_fn(|_| Vec::new());
@@ -172,5 +197,44 @@ pub(crate) mod rss5_boolean {
                 })
             })
             .collect()
+    }
+
+    #[test]
+    fn aggregation_assigns_each_component_once() {
+        use rand::{rngs::StdRng, SeedableRng};
+
+        // Activate one component at a time. Check each sender separately:
+        // XORing all three replicas by mistake would also reconstruct the bit.
+        let components_by_sender: [&[(usize, usize)]; 3] = [
+            &[(1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4)],
+            &[(0, 2), (0, 3), (0, 4)],
+            &[(0, 1)],
+        ];
+        for (owner, pairs) in components_by_sender.iter().enumerate() {
+            for &pair in *pairs {
+                for sender in 0..3 {
+                    let view = RssShare {
+                        slots: std::array::from_fn(|slot| {
+                            RingElement(u64::from(slot_pair(sender, slot) == pair))
+                        }),
+                    };
+                    assert_eq!(
+                        aggregation_word(sender, &view),
+                        u64::from(sender == owner),
+                        "component {pair:?}, sender P{sender}"
+                    );
+                }
+            }
+        }
+
+        // 65 rows, with matches at rows 63 and 64 (zero-based). Share all
+        // 128 bits so the 63 padding bits are freshly shared zeros.
+        let expected = [1u64 << 63, 1];
+        let views = share(&mut StdRng::seed_from_u64(42), &expected);
+        for (i, expected_word) in expected.into_iter().enumerate() {
+            let [a, b, c] =
+                std::array::from_fn(|sender| aggregation_word(sender, &views[sender][i]));
+            assert_eq!(a ^ b ^ c, expected_word, "packed word {i}");
+        }
     }
 }
