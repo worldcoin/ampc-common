@@ -230,6 +230,22 @@ pub(crate) async fn galois_ring_to_rep3_components(
     items: Vec<RingElement<u16>>,
 ) -> Result<Rep3Components16> {
     let network = &mut session.network_session;
+    // Agree on the batch size before advancing either pairwise PRF stream.
+    let local_len = items.len() as u64;
+    let length = NetworkValue::RingElement64(RingElement(local_len));
+    network.send_next(length.clone()).await?;
+    network.send_prev(length).await?;
+
+    let prev = network.receive_prev().await?;
+    let next = network.receive_next().await?;
+    for (peer, message) in [("previous", prev), ("next", next)] {
+        let NetworkValue::RingElement64(RingElement(peer_len)) = message else {
+            bail!("Expected Rep3 input length from {peer} party");
+        };
+        if peer_len != local_len {
+            bail!("Rep3 input length mismatch: local={local_len}, {peer}={peer_len}");
+        }
+    }
     let (prf_my_values, prf_prev_values) = session.prf.gen_rands_batch(items.len());
 
     // make sure we mask the input with a zero sharing
@@ -250,12 +266,15 @@ pub(crate) async fn galois_ring_to_rep3_components(
         .await?;
 
     // receiving from previous party
-    let shares_b = {
-        match network.receive_prev().await {
-            Ok(NetworkValue::VecRing16(message)) => Ok(message),
-            _ => Err(eyre!("Error in receiving in galois_ring_to_rep3 operation")),
-        }
-    }?;
+    let NetworkValue::VecRing16(shares_b) = network.receive_prev().await? else {
+        bail!("Expected masked Rep3 components from previous party");
+    };
+    if shares_b.len() != masked_items.len() {
+        bail!(
+            "Received {} Rep3 components, expected {local_len}",
+            shares_b.len()
+        );
+    }
     Ok((masked_items, shares_b))
 }
 
@@ -785,6 +804,37 @@ mod tests {
     use rand::RngCore;
     use rand::SeedableRng;
     use tokio::task::JoinSet;
+
+    #[tokio::test]
+    async fn rep3_length_mismatch_preserves_prfs_and_session() -> Result<()> {
+        let runtime = LocalRuntime::mock_setup_with_channel().await?;
+        let mut jobs = JoinSet::new();
+        for (party, mut session) in runtime.sessions.into_iter().enumerate() {
+            jobs.spawn(async move {
+                let mut original_prf = session.prf.clone();
+                let len = [0, 2, 2][party];
+                let err = galois_ring_to_rep3(&mut session, vec![RingElement(1); len])
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("Rep3 input length mismatch"));
+                assert_eq!(
+                    session.prf.gen_rands::<u64>(),
+                    original_prf.gen_rands::<u64>()
+                );
+
+                assert!(galois_ring_to_rep3(&mut session, vec![]).await?.is_empty());
+                let shares = galois_ring_to_rep3(&mut session, vec![RingElement(1)]).await?;
+                assert_eq!(open_ring(&mut session, &shares).await?, vec![3]);
+                Ok::<_, eyre::Report>(())
+            });
+        }
+        for result in
+            tokio::time::timeout(std::time::Duration::from_secs(5), jobs.join_all()).await?
+        {
+            result?;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_setup_replicated_prf() {
