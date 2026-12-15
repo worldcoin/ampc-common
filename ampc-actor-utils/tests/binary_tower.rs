@@ -2,7 +2,7 @@
 //! no-match trials per size. The table reports local wall-clock medians in milliseconds.
 #[path = "or_tree/benchmark.rs"]
 mod benchmark;
-#[path = "binary_tower/tower.rs"]
+#[path = "../src/protocol/tower.rs"]
 mod tower;
 
 use ampc_actor_utils::{
