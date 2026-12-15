@@ -1,5 +1,7 @@
 name: Check Cargo Dependencies
 on:
+  schedule:
+    - cron: "13 6 * * *"
   push:
     branches:
       - main
