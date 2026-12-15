@@ -1,5 +1,7 @@
 //! OR_TREE_ROWS accepts comma-separated gallery sizes. OR_TREE_SAMPLES sets the measured
 //! no-match trials per size. The table reports local wall-clock medians in milliseconds.
+#[path = "or_tree/benchmark.rs"]
+mod benchmark;
 #[path = "binary_tower/tower.rs"]
 mod tower;
 
@@ -161,25 +163,9 @@ fn print_timing_row(rows: usize, padded_bits: usize, timings: &mut [TrialTiming]
     );
 }
 
-fn setting(name: &str, default: &str) -> Result<String> {
-    match std::env::var(name) {
-        Ok(value) => Ok(value),
-        Err(std::env::VarError::NotPresent) => Ok(default.to_owned()),
-        Err(error) => Err(error).wrap_err_with(|| format!("cannot read {name}")),
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_operator_masking() -> Result<()> {
-    let sizes = setting("OR_TREE_ROWS", "0,100,128,129,257")?
-        .split(',')
-        .map(|n| n.trim().parse::<usize>())
-        .collect::<Result<Vec<_>, _>>()
-        .wrap_err("OR_TREE_ROWS must be a comma-separated list of nonnegative integers")?;
-    let samples: usize = setting("OR_TREE_SAMPLES", "101")?
-        .parse()
-        .wrap_err("OR_TREE_SAMPLES must be a positive integer")?;
-    ensure!(samples > 0, "OR_TREE_SAMPLES must be positive");
+    let (sizes, samples) = benchmark::gallery_settings()?;
     println!("\nEncoding: binius-wiedemann (Binius BinaryField128b limbs in a Wiedemann tower, one bit per row, least-significant bit first, zero-padded shares).");
     println!("No-match gallery, median milliseconds over {samples} trials after one warmup (in-process channels).\n");
     println!("| Rows | Padded bits | P0 sample (ms) | P1 multiply (ms) | P2 multiply (ms) | End-to-end (ms) |");
