@@ -172,7 +172,7 @@ fn seed_to_rng(seed: PrfSeed) -> PrfRng {
 
 /// Number of parties in the ORBIT5 protocol configuration used by
 /// [`ThresholdPrfKeys`] and [`PairwisePrfKeys`].
-pub const ORBIT5_PARTY_COUNT: usize = 5;
+pub use ampc_secret_sharing::shares::rss5::ORBIT5_PARTY_COUNT;
 
 /// The roles of all ORBIT5 parties, in index order.
 pub fn orbit5_roles() -> [Role; ORBIT5_PARTY_COUNT] {
