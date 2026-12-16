@@ -350,6 +350,47 @@ pub async fn mark_ingested_requests_persisted_up_to_tx(
     Ok(result.rows_affected())
 }
 
+/// At startup, release only the inputs for the unfinished modifications being
+/// discarded. The caller must fence live writers, map each modification to one
+/// sequence and roll back the whole recovery transaction on error.
+///
+/// PostgreSQL counts already unclaimed rows too. This makes a second recovery
+/// safe while still requiring a distinct, valid, nonempty input for every key.
+pub async fn release_retryable_ingested_requests_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    sequence_numbers: &[String],
+) -> Result<()> {
+    if sequence_numbers.is_empty() {
+        return Ok(());
+    }
+    for key in sequence_numbers {
+        ensure!(
+            normalize_sns_sequence_number(key)? == *key,
+            "recovery sequence number is not normalized"
+        );
+    }
+    let released = sqlx::query(
+        r#"
+        UPDATE ingested_requests
+        SET consumed_batch_id = NULL
+        WHERE sequence_number = ANY($1::text[])
+          AND persisted_at IS NULL
+          AND is_valid
+          AND message_body <> ''
+        "#,
+    )
+    .bind(sequence_numbers)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    ensure!(
+        released == sequence_numbers.len() as u64,
+        "found {released} retryable ingested requests for {} unfinished modifications",
+        sequence_numbers.len()
+    );
+    Ok(())
+}
+
 /// Releases claims that were never persisted (crash/restart recovery). Batch ids
 /// restart at 1 on boot, so a claim without a persist mark can never be trusted.
 /// Returns rows affected.
@@ -438,6 +479,53 @@ mod tests {
         mark_ingested_requests_persisted_exact_tx(&mut tx, std::slice::from_ref(&key)).await?;
         tx.commit().await?;
         assert_eq!(completed_ingested_sequence_number(&pool).await?, Some(key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to PostgreSQL"]
+    async fn recovery_releases_only_distinct_retryable_inputs() -> Result<()> {
+        let pool = journal_pool().await?;
+        let mut tx = pool.begin().await?;
+        let completed = normalize_sns_sequence_number("1")?;
+        let invalid = normalize_sns_sequence_number("2")?;
+        let erased = normalize_sns_sequence_number("3")?;
+        let retry = normalize_sns_sequence_number("4")?;
+        let unrelated = normalize_sns_sequence_number("5")?;
+        let missing = normalize_sns_sequence_number("6")?;
+        insert_ingested_request_tx(&mut tx, &completed, "done", true).await?;
+        insert_ingested_request_tx(&mut tx, &invalid, "invalid", false).await?;
+        insert_ingested_request_tx(&mut tx, &erased, "", true).await?;
+        insert_ingested_request_tx(&mut tx, &retry, "retry", true).await?;
+        insert_ingested_request_tx(&mut tx, &unrelated, "other", true).await?;
+        mark_ingested_requests_consumed(&mut *tx, &[retry.clone(), unrelated, erased.clone()], 1)
+            .await?;
+        mark_ingested_requests_persisted_exact_tx(&mut tx, std::slice::from_ref(&completed))
+            .await?;
+        tx.commit().await?;
+
+        for other in [completed.clone(), invalid, erased, retry.clone(), missing] {
+            let mut tx = pool.begin().await?;
+            let err = release_retryable_ingested_requests_tx(&mut tx, &[retry.clone(), other])
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("found 1 retryable"));
+            tx.rollback().await?;
+            assert_eq!(count_pending_ingested_requests(&pool).await?, 0);
+        }
+
+        let mut tx = pool.begin().await?;
+        release_retryable_ingested_requests_tx(&mut tx, &[]).await?;
+        release_retryable_ingested_requests_tx(&mut tx, std::slice::from_ref(&retry)).await?;
+        release_retryable_ingested_requests_tx(&mut tx, std::slice::from_ref(&retry)).await?;
+        tx.commit().await?;
+        let pending = pending_ingested_requests(&pool, 5).await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].sequence_number, retry);
+        assert_eq!(
+            completed_ingested_sequence_number(&pool).await?,
+            Some(completed)
+        );
         Ok(())
     }
 
