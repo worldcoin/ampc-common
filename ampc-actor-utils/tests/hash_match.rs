@@ -1,13 +1,11 @@
 //! Local three-party gallery check. The harness acts as signup and compares two 32-byte tags.
-#[path = "or_tree/benchmark.rs"]
-mod benchmark;
 
 use ampc_actor_utils::{
     execution::local::{generate_local_identities, LocalRuntime},
     protocol::{hash_match::HashSender, prf::Prf, test_utils::create_array_sharing},
 };
 use ampc_secret_sharing::shares::bit::Bit;
-use eyre::{bail, ensure, Result};
+use eyre::{bail, ensure, Result, WrapErr};
 use rand::{rngs::StdRng, SeedableRng};
 use std::{sync::Arc, time::Instant};
 
@@ -49,13 +47,30 @@ async fn three_operator_hash_masking() -> Result<()> {
     Ok(())
 }
 
+fn setting(name: &str, default: &str) -> Result<String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(value),
+        Err(std::env::VarError::NotPresent) => Ok(default.to_owned()),
+        Err(error) => Err(error).wrap_err_with(|| format!("cannot read {name}")),
+    }
+}
+
 #[tokio::test]
-#[ignore = "run with scripts/bench-or-tree.sh"]
+#[ignore = "run with scripts/bench-hash-match.sh"]
 async fn benchmark_hash_gallery() -> Result<()> {
-    let (sizes, samples) = benchmark::gallery_settings()?;
+    let sizes = setting("OR_TREE_ROWS", "0,100,128,129,257")?
+        .split(',')
+        .map(|n| n.trim().parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()
+        .wrap_err("OR_TREE_ROWS must be a comma-separated list of nonnegative integers")?;
+    let samples: usize = setting("OR_TREE_SAMPLES", "101")?
+        .parse()
+        .wrap_err("OR_TREE_SAMPLES must be a positive integer")?;
+    ensure!(samples > 0, "OR_TREE_SAMPLES must be positive");
+
     let mut rng = StdRng::seed_from_u64(42);
     println!("SHA-256 local no-match median over {samples} samples after one warmup.");
-    println!("| Rows | End-to-end (ms) |");
+    println!("| Input bits | Aggregation (ms) |");
     println!("|---:|---:|");
     for rows in sizes {
         let (p1, p2) = hash_senders().await?;

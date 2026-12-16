@@ -7,7 +7,6 @@ pub mod ops;
 pub mod prf;
 pub mod shuffle;
 pub mod test_utils;
-mod tower;
 
 // Re-export key types
 pub use prf::{Prf, PrfSeed};

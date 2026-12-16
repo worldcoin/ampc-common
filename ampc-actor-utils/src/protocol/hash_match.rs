@@ -1,10 +1,13 @@
-use super::tower;
+//! Private match aggregation for replicated 3PC bit shares.
+//! P1 hashes c₁ XOR c₀ and P2 hashes c₂. Their operands are equal exactly
+//! when the shared vector c₀ XOR c₁ XOR c₂ is all zero.
+
 use crate::execution::session::Session;
 use ampc_secret_sharing::{
     shares::{bit::Bit, VecShare},
     Share,
 };
-use binius_field::BinaryField128b as Limb;
+use binius_field::{BinaryField128b as Limb, TowerField};
 use eyre::{bail, Result};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
@@ -77,13 +80,25 @@ fn derive_hash_masks(key: &[u8; 32], comparison_id: u64) -> ([u8; 32], [u8; 32])
     (a, b)
 }
 
+/// Multiply in GF(2^256) with basis (1, t) over GF(2^128).
+/// Here t² = 1 + s·t, where s is the top generator of the 128-bit field.
+fn multiply_256([x0, x1]: [Limb; 2], [y0, y1]: [Limb; 2]) -> [Limb; 2] {
+    let low = x0 * y0;
+    let high = x1 * y1;
+    let cross = (x0 + x1) * (y0 + y1) + low + high;
+    let scaled_high = high
+        .mul_primitive(Limb::TOWER_LEVEL - 1)
+        .expect("valid 128-bit tower generator");
+    [low + high, cross + scaled_high]
+}
+
 fn affine_hash_tag(digest: [u8; 32], a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
     // One GF(2^256) element is exactly two little-endian tower limbs, low limb first.
     fn limbs(bytes: &[u8; 32]) -> [Limb; 2] {
         let (words, _) = bytes.as_chunks::<16>();
         [words[0], words[1]].map(|word| Limb::new(u128::from_le_bytes(word)))
     }
-    let product = tower::multiply(&limbs(&a), &limbs(&digest));
+    let product = multiply_256(limbs(&a), limbs(&digest));
     let mut tag = b;
     for (chunk, limb) in tag.chunks_exact_mut(16).zip(product) {
         for (byte, product_byte) in chunk.iter_mut().zip(limb.val().to_le_bytes()) {
@@ -96,6 +111,28 @@ fn affine_hash_tag(digest: [u8; 32], a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn affine_tag_known_answer() {
+        let digest = Sha256::digest(b"match vector").into();
+        let (a, b) = derive_hash_masks(&[0x42; 32], 7);
+        assert_eq!(
+            hex::encode(affine_hash_tag(digest, a, b)),
+            "803fb38d4bb0267b3b82f84fbd92c17f0fca13fd5e631e0d05aad5a8e15566b8"
+        );
+    }
+
+    #[test]
+    fn extension_basis_products() {
+        use binius_field::Field;
+
+        let t = [Limb::ZERO, Limb::ONE];
+        let one_plus_t = [Limb::ONE, Limb::ONE];
+        let s = Limb::new(1 << 64);
+        assert_eq!(multiply_256(t, t), [Limb::ONE, s]);
+        assert_eq!(multiply_256(one_plus_t, t), [Limb::ONE, s + Limb::ONE]);
+        assert_eq!(multiply_256(t, one_plus_t), [Limb::ONE, s + Limb::ONE]);
+    }
 
     #[test]
     fn hash_mask_domains_and_affine_offset() {
