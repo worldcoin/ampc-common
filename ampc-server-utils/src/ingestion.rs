@@ -225,6 +225,28 @@ pub async fn mark_ingested_requests_persisted_tx(
     Ok(persisted.len() as u64)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("marked {marked} of {expected} claimed requests persisted")]
+pub struct IngestionCompletionMismatch {
+    pub expected: u64,
+    pub marked: u64,
+}
+
+/// Require one newly completed row per supplied sequence. Roll back the result
+/// transaction on error, since a partial update may have advanced the watermark.
+pub async fn mark_ingested_requests_persisted_exact_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    sequence_numbers: &[String],
+) -> Result<()> {
+    let marked = mark_ingested_requests_persisted_tx(tx, sequence_numbers).await?;
+    let expected = sequence_numbers.len() as u64;
+    ensure!(
+        marked == expected,
+        IngestionCompletionMismatch { expected, marked }
+    );
+    Ok(())
+}
+
 /// Highest durably completed sequence, independent of retained journal rows.
 pub async fn completed_ingested_sequence_number(pool: &PgPool) -> Result<Option<String>> {
     let Json(completed): Json<Option<String>> = sqlx::query_scalar(
@@ -368,9 +390,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    #[ignore = "requires DATABASE_URL pointing to PostgreSQL"]
-    async fn restart_retries_only_uncommitted_inputs_in_fifo_order() -> Result<()> {
+    async fn journal_pool() -> Result<PgPool> {
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect(&std::env::var("DATABASE_URL")?)
@@ -389,7 +409,42 @@ mod tests {
             "#,
         ))
         .await?;
+        Ok(pool)
+    }
 
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to PostgreSQL"]
+    async fn exact_completion_rejects_partial_updates_and_allows_retry() -> Result<()> {
+        let pool = journal_pool().await?;
+        let key = normalize_sns_sequence_number("9")?;
+        let mut tx = pool.begin().await?;
+        assert!(insert_ingested_request_tx(&mut tx, &key, "first", true).await?);
+        tx.commit().await?;
+
+        for other in [normalize_sns_sequence_number("10")?, key.clone()] {
+            let mut tx = pool.begin().await?;
+            let err = mark_ingested_requests_persisted_exact_tx(&mut tx, &[key.clone(), other])
+                .await
+                .unwrap_err();
+            let mismatch = err.downcast::<IngestionCompletionMismatch>()?;
+            assert_eq!((mismatch.marked, mismatch.expected), (1, 2));
+            tx.rollback().await?;
+            assert_eq!(completed_ingested_sequence_number(&pool).await?, None);
+            assert_eq!(count_pending_ingested_requests(&pool).await?, 1);
+        }
+
+        let mut tx = pool.begin().await?;
+        mark_ingested_requests_persisted_exact_tx(&mut tx, &[]).await?;
+        mark_ingested_requests_persisted_exact_tx(&mut tx, std::slice::from_ref(&key)).await?;
+        tx.commit().await?;
+        assert_eq!(completed_ingested_sequence_number(&pool).await?, Some(key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to PostgreSQL"]
+    async fn restart_retries_only_uncommitted_inputs_in_fifo_order() -> Result<()> {
+        let pool = journal_pool().await?;
         let mut tx = pool.begin().await?;
         assert!(insert_ingested_request_tx(&mut tx, "10", "second", true).await?);
         assert!(insert_ingested_request_tx(&mut tx, "9", "first", true).await?);
