@@ -16,7 +16,7 @@ eyre = { workspace = true }
 reqwest = { workspace = true }
 alkali = { workspace = true }
 hex.workspace = true
-quantum-box = "=0.2.0"
+quantum-box = { workspace = true }
 rand.workspace = true
 sha2 = "0.10"
 zeroize = "1"

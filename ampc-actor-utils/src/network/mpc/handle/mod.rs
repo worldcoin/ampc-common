@@ -21,6 +21,11 @@ use crate::protocol::prf::ORBIT5_PARTY_COUNT;
 use async_trait::async_trait;
 use eyre::Result;
 use itertools::izip;
+use rustls::{
+    crypto::aws_lc_rs::{self, kx_group::MLKEM1024},
+    version::TLS13,
+    ClientConfig, ServerConfig,
+};
 use tokio_util::sync::CancellationToken;
 
 pub const DEFAULT_MPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -161,20 +166,32 @@ pub async fn build_network_handle_with_timeout(
             .as_ref()
             .ok_or(eyre::eyre!("Leaf certificate is required for TLS"))?;
 
-        let listener = TlsServer::new(
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = vec![MLKEM1024];
+        let provider = Arc::new(provider);
+        let server_builder = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&TLS13])?;
+        let client_builder =
+            ClientConfig::builder_with_provider(provider).with_protocol_versions(&[&TLS13])?;
+
+        let listener = TlsServer::new_with_builder(
             my_addr,
             TlsServerConfig::Mutual {
                 root_certs: root_certs.clone(),
                 key_file: private_key.clone(),
                 cert_file: leaf_cert.clone(),
             },
+            server_builder,
         )
         .await?;
-        let connector = TlsClient::new(TlsClientConfig::Mutual {
-            root_certs,
-            key_file: private_key.clone(),
-            cert_file: leaf_cert.clone(),
-        })
+        let connector = TlsClient::new_with_builder(
+            TlsClientConfig::Mutual {
+                root_certs,
+                key_file: private_key.clone(),
+                cert_file: leaf_cert.clone(),
+            },
+            client_builder,
+        )
         .await?;
         build_network_handle!(listener, connector, args.tls.clone())
     } else {

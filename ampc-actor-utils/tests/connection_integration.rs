@@ -1,14 +1,17 @@
 use ampc_actor_utils::{
     execution::player::Identity,
-    network::tcp::{
-        connection::{
-            accept_loop,
-            client::{TcpClient, TlsClient},
-            server::{TcpServer, TlsServer},
-            ConnectionRequest,
+    network::{
+        mpc::{build_network_handle, NetworkHandleArgs},
+        tcp::{
+            connection::{
+                accept_loop,
+                client::{TcpClient, TlsClient},
+                server::{TcpServer, TlsServer},
+                ConnectionRequest,
+            },
+            to_inaddr_any, ConnectionConfig, ConnectionId, Peer, TcpStreamConn, TlsClientConfig,
+            TlsConfig, TlsServerConfig, TlsStreamConn,
         },
-        to_inaddr_any, ConnectionConfig, ConnectionId, Peer, TcpStreamConn, TlsClientConfig,
-        TlsServerConfig, TlsStreamConn,
     },
 };
 use eyre::Result;
@@ -21,13 +24,106 @@ use std::io::Write;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::mpsc,
     time::{timeout, Duration},
 };
-use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer};
+use tokio_rustls::{
+    rustls::{
+        crypto::aws_lc_rs::{
+            self,
+            kx_group::{MLKEM1024, SECP256R1, SECP384R1, X25519, X25519MLKEM768},
+        },
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+        version::{TLS12, TLS13},
+        AlertDescription, ClientConfig, Error as RustlsError, NamedGroup, ProtocolVersion,
+        RootCertStore,
+    },
+    TlsConnector,
+};
 use tokio_util::sync::CancellationToken;
 use tracing_test::traced_test;
+
+#[tokio::test]
+async fn mpc_peer_tls_requires_tls13_and_mlkem1024() -> Result<()> {
+    let setup = cert_utils::get_client_server_setup().await?;
+    let certs = &setup.certs;
+    let shutdown = CancellationToken::new();
+    let _shutdown_guard = shutdown.clone().drop_guard();
+    let addresses = vec![setup.addr.to_string(); 3];
+    let _handle = build_network_handle(
+        NetworkHandleArgs {
+            party_index: 0,
+            addresses: addresses.clone(),
+            outbound_addresses: addresses,
+            connection_parallelism: 1,
+            request_parallelism: 1,
+            sessions_per_request: 1,
+            tls: Some(TlsConfig {
+                private_key: Some(certs.server_key_path.clone()),
+                leaf_cert: Some(certs.server_cert_path.clone()),
+                root_certs: vec![certs.ca_cert_path.clone(); 3],
+            }),
+        },
+        shutdown,
+    )
+    .await?;
+
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file(&certs.ca_cert_path)?)?;
+    let client_cert = CertificateDer::from_pem_file(&certs.client_cert_path)?;
+    for (version, group, expected_alert) in [
+        (&TLS13, MLKEM1024, None),
+        (&TLS12, X25519, Some(AlertDescription::ProtocolVersion)),
+        (&TLS13, X25519, Some(AlertDescription::HandshakeFailure)),
+        (&TLS13, SECP256R1, Some(AlertDescription::HandshakeFailure)),
+        (&TLS13, SECP384R1, Some(AlertDescription::HandshakeFailure)),
+        (
+            &TLS13,
+            X25519MLKEM768,
+            Some(AlertDescription::HandshakeFailure),
+        ),
+    ] {
+        let mut provider = aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        let config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])?
+            .with_root_certificates(roots.clone())
+            .with_client_auth_cert(
+                vec![client_cert.clone()],
+                PrivateKeyDer::from_pem_file(&certs.client_key_path)?,
+            )?;
+        let tcp_stream = TcpStream::connect(setup.addr).await?;
+        let result = timeout(
+            Duration::from_secs(5),
+            TlsConnector::from(Arc::new(config)).connect("localhost".try_into()?, tcp_stream),
+        )
+        .await?;
+
+        if let Some(alert) = expected_alert {
+            let err = result.expect_err("the MPC listener accepted a disallowed TLS offer");
+            let tls_error = err
+                .get_ref()
+                .and_then(|err| err.downcast_ref::<RustlsError>());
+            assert_eq!(tls_error, Some(&RustlsError::AlertReceived(alert)));
+        } else {
+            let stream = result?;
+            let (_, connection) = stream.get_ref();
+            assert_eq!(
+                connection.protocol_version(),
+                Some(ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(
+                connection
+                    .negotiated_key_exchange_group()
+                    .map(|group| group.name()),
+                Some(NamedGroup::MLKEM1024)
+            );
+        }
+    }
+
+    Ok(())
+}
 
 /// Test utilities for certificate generation
 mod cert_utils {

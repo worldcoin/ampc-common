@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
-    RootCertStore, ServerConfig,
+    ConfigBuilder, RootCertStore, ServerConfig, WantsVerifier,
 };
 use tokio_rustls::{TlsAcceptor, TlsStream};
 
@@ -25,6 +25,14 @@ pub struct TcpServer {
 
 impl TlsServer {
     pub async fn new(own_addr: SocketAddr, cfg: TlsServerConfig) -> Result<Self, SetupError> {
+        Self::new_with_builder(own_addr, cfg, ServerConfig::builder()).await
+    }
+
+    pub(crate) async fn new_with_builder(
+        own_addr: SocketAddr,
+        cfg: TlsServerConfig,
+        builder: ConfigBuilder<ServerConfig, WantsVerifier>,
+    ) -> Result<Self, SetupError> {
         let tls_mode = match &cfg {
             TlsServerConfig::ServerOnly { .. } => TlsMode::ServerOnly,
             TlsServerConfig::Mutual { .. } => TlsMode::Mutual,
@@ -46,7 +54,7 @@ impl TlsServer {
                     .map_err(|e| TlsError::PrivateKeyError(e.to_string()))
                     .map_err(SetupError::from)?;
 
-                ServerConfig::builder()
+                builder
                     .with_no_client_auth()
                     .with_single_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))
@@ -83,12 +91,14 @@ impl TlsServer {
                             .map_err(SetupError::from)?;
                     }
                 }
-                let client_verifier =
-                    WebPkiClientVerifier::builder(<Arc<RootCertStore>>::from(root_cert_store))
-                        .build()
-                        .map_err(|e| TlsError::ConfigError(e.to_string()))
-                        .map_err(SetupError::from)?;
-                ServerConfig::builder()
+                let client_verifier = WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(root_cert_store),
+                    builder.crypto_provider().clone(),
+                )
+                .build()
+                .map_err(|e| TlsError::ConfigError(e.to_string()))
+                .map_err(SetupError::from)?;
+                builder
                     .with_client_cert_verifier(client_verifier)
                     .with_single_cert(certs, key)
                     .map_err(|e| TlsError::ConfigError(e.to_string()))

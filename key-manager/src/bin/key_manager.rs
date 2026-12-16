@@ -71,7 +71,7 @@ struct KeyManagerCli {
     #[arg(long, env, value_enum, default_value_t = KeyType::Ecdh)]
     key_type: KeyType,
 
-    #[arg(short, long, env, default_value = "wf-smpcv2-stage-public-keys")]
+    #[arg(short, long, env, default_value = "wf-smpcv2-pki-stage")]
     public_key_bucket_name: String,
 
     /// Prefix for the public-key S3 object name. Final object key is `{prefix}-{node_id}`.
