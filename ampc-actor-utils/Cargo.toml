@@ -12,6 +12,8 @@ tokio-util.workspace = true
 async-trait = "~0.1"
 async-channel = "2.3.1"
 blake3 = "1"
+sha2 = "0.10"
+binius_field = { git = "https://github.com/IrreducibleOSS/binius.git", rev = "47675e19c86c0fb676f75437073a77af8e337938", default-features = false }
 futures.workspace = true
 socket2 = { version = "0.6.0", features = ["all"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs"] }
