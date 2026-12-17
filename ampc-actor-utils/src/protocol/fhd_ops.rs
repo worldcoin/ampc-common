@@ -145,10 +145,9 @@ pub async fn fhd_greater_than_threshold_pre_lifted_masks(
 /// the fixed anonymous-statistics threshold without materializing the dense
 /// scalar Rep3 batch.
 ///
-/// The refresh is exactly the one used by `galois_ring_to_rep3`: it consumes
-/// the same PRF values, sends one `VecRing16` to the next party, and receives
-/// the previous party's refreshed components. The returned holder can later
-/// materialize only the publicly selected candidate code and mask shares.
+/// As in `galois_ring_to_rep3`, all parties agree on the input length before
+/// drawing PRF masks and exchanging refreshed components. The returned holder
+/// can later materialize only the publicly selected candidate code and mask shares.
 #[instrument(level = "trace", target = "searcher::network", skip_all)]
 pub async fn fhd_greater_than_anon_stats_from_galois(
     session: &mut Session,
