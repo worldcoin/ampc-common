@@ -11,7 +11,7 @@ metadata:
     - title: Documentation
       url: PLACEHOLDER-ADD-DOCUMENTATION-URL
     - title: Slack
-      url: https://tfh.slack.com/app_redirect?channel=public-proof-of-personhood-team
+      url: https://tfh.slack.com/archives/C0530GD6LGH
   name: ampc-common
 spec:
   lifecycle: production
