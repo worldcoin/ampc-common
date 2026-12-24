@@ -2,6 +2,7 @@ pub mod anon_stats;
 pub mod binary;
 pub mod dealer_5pc;
 pub mod fhd_ops;
+pub mod hash_match;
 pub mod nhd_ops;
 pub mod ops;
 pub mod prf;
